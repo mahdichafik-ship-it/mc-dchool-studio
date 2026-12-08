@@ -73,7 +73,7 @@ export function AppLayout({
         </div>
 
         {/* Nav */}
-        <nav className="flex-1 px-3 py-4 space-y-1">
+        <nav className="flex min-h-0 flex-1 flex-col space-y-1 px-3 py-4">
           <SidebarHint text="Return to the project list.">
             <Button
               variant={currentPage === 'projects' ? 'sidebar-active' : 'sidebar'}
@@ -86,7 +86,7 @@ export function AppLayout({
           </SidebarHint>
 
           {projectName && currentPage === 'project-view' && (
-            <div className="ml-1 mt-2">
+            <div className="ml-1 mt-2 flex min-h-0 flex-1 flex-col">
               <SidebarHint text={projectNavOpen ? `Hide this project’s ${containerPlural.toLowerCase()}.` : `Show this project’s ${containerPlural.toLowerCase()}.`}>
                 <button
                   type="button"
@@ -100,39 +100,37 @@ export function AppLayout({
                 </button>
               </SidebarHint>
               {projectNavOpen && (
-                <div id="project-class-navigation" className="mt-1 space-y-0.5 pl-4">
-                  <SidebarHint text={`Show ${peopleLabel} from every ${containerLabel.toLowerCase()}.`}>
-                    <button
-                      type="button"
-                      onClick={() => onSelectClass?.(null)}
-                      className={cn(
-                        'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[11px] transition-colors',
-                        selectedClassId === null
-                          ? 'bg-white/10 font-semibold text-white'
-                          : 'text-slate-500 hover:bg-white/5 hover:text-slate-200',
-                      )}
-                    >
-                      <span>All {peopleLabel}</span>
-                      <span className="text-[10px] text-slate-500">{projectClasses.reduce((total, item) => total + item.studentCount, 0)}</span>
-                    </button>
-                  </SidebarHint>
+                <div id="project-class-navigation" className="mt-1 min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain pl-4">
+                  <button
+                    type="button"
+                    onClick={() => onSelectClass?.(null)}
+                    title={`Show ${peopleLabel} from every ${containerLabel.toLowerCase()}.`}
+                    className={cn(
+                      'flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[11px] transition-colors',
+                      selectedClassId === null
+                        ? 'bg-white/10 font-semibold text-white'
+                        : 'text-slate-500 hover:bg-white/5 hover:text-slate-200',
+                    )}
+                  >
+                    <span>All {peopleLabel}</span>
+                    <span className="text-[10px] text-slate-500">{projectClasses.reduce((total, item) => total + item.studentCount, 0)}</span>
+                  </button>
                   {projectClasses.map((projectClass) => (
                     <div key={projectClass.id} className="group/class flex items-center gap-1">
-                      <SidebarHint text={`Show ${peopleLabel} from ${projectClass.className}.`}>
-                        <button
-                          type="button"
-                          onClick={() => onSelectClass?.(projectClass.id)}
-                          className={cn(
-                            'flex min-w-0 flex-1 items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors',
-                            selectedClassId === projectClass.id
-                              ? 'bg-teal-500/15 font-semibold text-teal-300'
-                              : 'text-slate-500 hover:bg-white/5 hover:text-slate-200',
-                          )}
-                        >
-                          <span className="truncate">{projectClass.className}</span>
-                          <span className="shrink-0 text-[10px] text-slate-500">{projectClass.studentCount}</span>
-                        </button>
-                      </SidebarHint>
+                      <button
+                        type="button"
+                        onClick={() => onSelectClass?.(projectClass.id)}
+                        title={`Show ${peopleLabel} from ${projectClass.className}.`}
+                        className={cn(
+                          'flex min-w-0 flex-1 items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors',
+                          selectedClassId === projectClass.id
+                            ? 'bg-teal-500/15 font-semibold text-teal-300'
+                            : 'text-slate-500 hover:bg-white/5 hover:text-slate-200',
+                        )}
+                      >
+                        <span className="truncate">{projectClass.className}</span>
+                        <span className="shrink-0 text-[10px] text-slate-500">{projectClass.studentCount}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => onRenameClass?.(projectClass.id)}
@@ -150,18 +148,16 @@ export function AppLayout({
                     <p className="px-2 py-1 text-[10px] text-slate-600">Loading {containerPlural.toLowerCase()}…</p>
                   )}
                   <div className="mt-2 border-t border-white/10 pt-2">
-                   <SidebarHint text={`Add a ${containerLabel.toLowerCase()} to this project.`}>
-                      <button
-                        type="button"
-                       onClick={onAddClass}
-                       disabled={!onAddClass}
-                       className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] font-medium text-slate-400 transition-colors hover:bg-white/5 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-                       title={`Add ${containerLabel.toLowerCase()}`}
-                      >
-                        <Plus className="size-3 shrink-0" />
-                        Add {containerLabel}
-                      </button>
-                    </SidebarHint>
+                    <button
+                      type="button"
+                      onClick={onAddClass}
+                      disabled={!onAddClass}
+                      className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] font-medium text-slate-400 transition-colors hover:bg-white/5 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                      title={`Add a ${containerLabel.toLowerCase()} to this project.`}
+                    >
+                      <Plus className="size-3 shrink-0" />
+                      Add {containerLabel}
+                    </button>
                   </div>
                 </div>
               )}

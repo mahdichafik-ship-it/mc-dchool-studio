@@ -18,6 +18,12 @@ import { getLivePreviewCacheDir, scheduleLivePreviewCacheCleanup } from './lib/l
 import { createShutdownCoordinator } from './lib/shutdownCoordinator'
 
 const isDev = !app.isPackaged
+const smokeDebugPort = process.env.CI === 'true'
+  ? process.env.MC_SCHOOL_STUDIO_SMOKE_DEBUG_PORT?.trim()
+  : undefined
+if (smokeDebugPort && /^\d+$/.test(smokeDebugPort)) {
+  app.commandLine.appendSwitch('remote-debugging-port', smokeDebugPort)
+}
 const handleBeforeQuit = createShutdownCoordinator({
   drain: async () => {
     await stopWirelessSpoolForShutdown()

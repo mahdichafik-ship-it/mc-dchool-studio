@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react'
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import {
   ArrowLeft, Folder, Play, Square, Search, Image, User,
   ChevronRight, ArrowRight, Camera, AlertCircle, ExternalLink, Download,
@@ -27,6 +27,8 @@ import {
 import { addToast } from '@/components/ui/toast'
 import { WirelessSpoolPanel } from '@/components/WirelessSpoolPanel'
 import { WirelessAssignmentReviewPanel } from '@/components/WirelessAssignmentReviewPanel'
+import { BatchQrImportDialog } from '@/components/BatchQrImportDialog'
+import { useBatchQrImport } from '@/hooks/useBatchQrImport'
 import {
   decodeResizedPreview,
   previewScheduler,
@@ -127,7 +129,7 @@ export function ProjectView({
   const departmentLabel = isCorporate ? 'Department' : 'Class'
   const employeeLabel = isCorporate ? 'Employee' : 'Student'
   const employeePlural = `${employeeLabel}s`
-  const { data: captureSummary } = useCaptureSummary(projectId)
+  const { data: captureSummary, reload: reloadCaptureSummary } = useCaptureSummary(projectId)
   const {
     data: captureReviewStatus,
     reload: reloadCaptureReviewStatus,
@@ -163,6 +165,32 @@ export function ProjectView({
     runNow: runUploadNow,
     retryFailed: retryProjectFailed,
   } = useLiveUpload(projectId)
+  const [batchQrImportOpen, setBatchQrImportOpen] = useState(false)
+  const refreshAfterBatchImport = useCallback(async () => {
+    await Promise.all([
+      reloadStudents(),
+      reloadAllProjectStudents(),
+      reloadUnmatchedPhotos(),
+      reloadProject(),
+      reloadUploadStatus(),
+      reloadCaptureReviewStatus(),
+      reloadCaptureSummary(),
+    ])
+  }, [
+    reloadCaptureReviewStatus,
+    reloadCaptureSummary,
+    reloadAllProjectStudents,
+    reloadProject,
+    reloadStudents,
+    reloadUnmatchedPhotos,
+    reloadUploadStatus,
+  ])
+  const batchQrImport = useBatchQrImport({
+    projectId,
+    open: batchQrImportOpen,
+    students: allProjectStudents,
+    onCommitted: refreshAfterBatchImport,
+  })
   const [search, setSearch] = useState('')
   const filteredStudents = filterRosterStudents(students, search)
   const selectedClass = classes.find((projectClass) => projectClass.id === selectedClassId)
@@ -470,7 +498,10 @@ export function ProjectView({
   }, [favoriteReviewStudentId, students])
 
   useEffect(() => {
-    if (!selectedStudent || selectedStudent.simpleQr || qrRepairInFlightRef.current.has(selectedStudent.id)) return
+    if (!selectedStudent
+      || project?.finishedAt
+      || (selectedStudent.simpleQr && selectedStudent.jsonQr)
+      || qrRepairInFlightRef.current.has(selectedStudent.id)) return
     const studentId = selectedStudent.id
     qrRepairInFlightRef.current.add(studentId)
     void window.api.invoke('students:ensureQr', { projectId, studentId })
@@ -486,7 +517,7 @@ export function ProjectView({
         })
       })
       .finally(() => qrRepairInFlightRef.current.delete(studentId))
-  }, [projectId, selectedStudent?.id, selectedStudent?.simpleQr, reloadStudents])
+  }, [projectId, project?.finishedAt, selectedStudent?.id, selectedStudent?.simpleQr, selectedStudent?.jsonQr, reloadStudents])
 
   useEffect(() => {
     if (favoriteReviewStudentId !== null) return
@@ -1945,6 +1976,21 @@ export function ProjectView({
                 startWatcher={startWatcher}
                 students={allProjectStudents}
               />
+              <div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setBatchQrImportOpen(true)}
+                  disabled={Boolean(project?.finishedAt || project?.archivedAt || project?.localFilesDeletedAt)}
+                  className="h-9 w-full justify-start bg-white text-slate-700 text-[10px] font-bold uppercase tracking-wider"
+                  title="Use a camera-card QR backup when tethering or FTP is unavailable"
+                >
+                  <Camera className="size-3.5 mr-1.5" /> Import camera-card QR backup
+                </Button>
+                <p className="mt-1 px-1 text-[9px] leading-relaxed text-slate-500">
+                  A separate fallback for tethering or FTP. It does not change either capture workflow.
+                </p>
+              </div>
               <WirelessAssignmentReviewPanel
                 photos={unmatchedPhotos}
                 onAssign={setReassignDialogPhoto}
@@ -2511,6 +2557,36 @@ export function ProjectView({
           </div>
         </form>
       </Dialog>
+      <BatchQrImportDialog
+        open={batchQrImportOpen}
+        projectName={project?.schoolName ?? 'Project'}
+        students={batchQrImport.students}
+        batches={batchQrImport.batches}
+        selectedBatch={batchQrImport.selectedBatch}
+        progress={batchQrImport.progress}
+        loadError={batchQrImport.loadError}
+        busy={batchQrImport.busy}
+        onClose={() => setBatchQrImportOpen(false)}
+        onScanFolder={batchQrImport.scanFolder}
+        onSelectBatch={(batchId) => void batchQrImport.selectBatch(batchId)}
+        onAssignItem={batchQrImport.assignItem}
+        onAssignSequence={batchQrImport.assignSequence}
+        onConfirmPortrait={batchQrImport.confirmPortrait}
+        onSetGroupPhoto={batchQrImport.setGroupPhoto}
+        onSetQrSlate={batchQrImport.setQrSlate}
+        onSplitBefore={batchQrImport.splitBefore}
+        onMergeSequences={batchQrImport.mergeSequences}
+        onSkipItem={batchQrImport.skipItem}
+        onCommit={async () => {
+          const groupPhotosHeld = batchQrImport.selectedBatch?.groupPhotoCount ?? 0
+          const result = await batchQrImport.commit()
+          addToast({
+            type: result.errors > 0 ? 'error' : result.needsReview > 0 ? 'info' : 'success',
+            title: result.errors > 0 ? 'Some photos need attention' : 'Camera-card import updated',
+            description: `${result.imported} imported · ${result.duplicates} duplicates · ${result.skipped} skipped · ${result.needsReview} still in review · ${groupPhotosHeld} group photos held out of student folders`,
+          })
+        }}
+      />
     </div>
   )
 }
@@ -3632,10 +3708,10 @@ function StudentDetail({
         className="max-w-sm"
       >
         <div className="flex flex-col items-center gap-4">
-          {student.simpleQr ? (
+          {student.simpleQr || student.jsonQr ? (
             <img
-              src={student.simpleQr}
-              alt={`${employeeLabel} QR Code`}
+              src={student.jsonQr || student.simpleQr!}
+              alt={`${employeeLabel} project-aware QR code`}
               className="w-64 max-w-full aspect-square rounded-2xl border-2 border-slate-100 bg-slate-50 p-3 shadow-inner"
               draggable={false}
             />
@@ -3714,10 +3790,10 @@ function PersistentQrCard({
       data-testid="card-persistent-qr"
     >
       <div className="flex size-[92px] shrink-0 items-center justify-center rounded-xl border border-teal-100 bg-white p-2 shadow-inner sm:size-[104px] lg:size-[132px] lg:p-2.5">
-        {student.simpleQr ? (
+        {student.simpleQr || student.jsonQr ? (
           <img
-            src={student.simpleQr}
-            alt={`${employeeLabel} QR code for ${student.firstName} ${student.lastName}`}
+            src={student.jsonQr || student.simpleQr!}
+            alt={`${employeeLabel} project-aware QR code for ${student.firstName} ${student.lastName}`}
             className="block aspect-square size-full object-contain"
             draggable={false}
             data-testid="img-persistent-qr"
@@ -3732,7 +3808,7 @@ function PersistentQrCard({
       <div className="min-w-0 flex-1 lg:w-full lg:flex-none lg:text-center">
         <div className="flex items-center gap-1.5 text-[9px] font-extrabold uppercase tracking-[.16em] text-teal-800 lg:justify-center">
           <QrCode className="size-3.5" />
-          Capture QR
+          {student.jsonQr ? 'Project-aware QR' : 'Legacy capture QR'}
         </div>
         <p className="mt-1 truncate font-mono text-[10px] font-semibold text-teal-950" title={`${student.firstName}.${student.lastName}.${student.generatedStudentId}`}>
           {student.firstName}.{student.lastName}.{student.generatedStudentId}

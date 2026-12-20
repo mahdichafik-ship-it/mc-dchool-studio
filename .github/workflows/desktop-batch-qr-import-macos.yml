@@ -1,0 +1,117 @@
+name: Desktop QR Import Development Check
+
+on:
+  push:
+    branches:
+      - feature/desktop-batch-qr-import
+    paths:
+      - ".github/workflows/desktop-batch-qr-import-macos.yml"
+      - "artifacts/mc-school-studio-desktop/**"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  packaged-mac-smoke:
+    name: macOS ${{ matrix.architecture }} Development smoke
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x64
+            runner: macos-15-intel
+            expected: x86_64
+          - architecture: arm64
+            runner: macos-15
+            expected: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out the Development branch
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Prepare macOS dependencies
+        run: |
+          node scripts/strip-replit-overrides.mjs
+          pnpm install --no-frozen-lockfile
+
+      - name: Run QR import and migration tests
+        run: |
+          pnpm --filter @workspace/mc-school-studio-desktop run typecheck
+          pnpm --filter @workspace/mc-school-studio-desktop run test:batch-qr-import
+          pnpm --filter @workspace/mc-school-studio-desktop run test:db-migration
+          pnpm --filter @workspace/mc-school-studio-desktop run test:watcher
+          pnpm --filter @workspace/mc-school-studio-desktop run test:wireless-spool
+
+      - name: Build Desktop bundles
+        run: pnpm --filter @workspace/mc-school-studio-desktop run build
+
+      - name: Package an unsigned app without release targets
+        env:
+          PACKAGE_ARCHITECTURE: ${{ matrix.architecture }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          pnpm --filter @workspace/mc-school-studio-desktop exec electron-builder \
+            --mac --dir "--${PACKAGE_ARCHITECTURE}" --publish never \
+            --config.directories.output=dist/development \
+            --config.mac.target=dir \
+            --config.mac.notarize=false \
+            --config.mac.hardenedRuntime=false
+
+      - name: Verify and launch the packaged app locally
+        env:
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+        run: |
+          set -euo pipefail
+          output_root="artifacts/mc-school-studio-desktop/dist/development"
+          echo "Packaged app bundles:"
+          find "$output_root" -type d -name '*.app' -print
+          app_path="$(find "$output_root" -type d -name '*.app' -print -quit)"
+          if [ -z "$app_path" ]; then
+            echo "::error::No .app bundle was created under $output_root"
+            find "$output_root" -maxdepth 5 -print || true
+            exit 1
+          fi
+          app_path="$(cd "$app_path" && pwd)"
+          echo "App bundle: $app_path"
+          executable_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \
+            "$app_path/Contents/Info.plist")"
+          executable="$app_path/Contents/MacOS/$executable_name"
+          echo "Packaged executable: $executable"
+          if [ ! -f "$executable" ]; then
+            echo "::error::Expected executable was not found: $executable"
+            ls -la "$app_path/Contents/MacOS" || true
+            exit 1
+          fi
+          if [ ! -x "$executable" ]; then
+            echo "::error::Packaged executable is not executable: $executable"
+            exit 1
+          fi
+          actual_arch="$(lipo -archs "$executable" 2>&1)" || {
+            echo "::error::Could not inspect executable architecture: $actual_arch"
+            exit 1
+          }
+          expected_arch="$EXPECTED_ARCH"
+          if [ "$expected_arch" = "x64" ]; then expected_arch="x86_64"; fi
+          echo "Packaged architecture: actual=$actual_arch expected=$expected_arch"
+          if [ "$actual_arch" != "$expected_arch" ]; then
+            echo "::error::Packaged architecture does not match the runner."
+            exit 1
+          fi
+          APP_BUNDLE_PATH="$app_path" APP_EXECUTABLE_PATH="$executable" EXPECTED_ARCH="$EXPECTED_ARCH" \
+            pnpm --filter @workspace/mc-school-studio-desktop exec \
+            node test/mac-packaged-launch-smoke.mjs

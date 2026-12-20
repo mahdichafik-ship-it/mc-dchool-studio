@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Jimp } from 'jimp'
-import { readQrFromImage } from '../src/main/lib/qrReader.ts'
+import { generateThumbnail, inspectQrImage, readQrFromImage } from '../src/main/lib/qrReader.ts'
+import { generateStudentQrCodes } from '../src/main/lib/studentQr.ts'
 
 const qrPngBase64 = [
   'iVBORw0KGgoAAAANSUhEUgAAAPAAAADwCAYAAAA+VemSAAAAAklEQVR4AewaftIAAAauSURBVO3BgW1jSxIEwawG/Xe5bh2Y94ERKal1GZH+g6SVBklrDZLW',
@@ -57,6 +58,97 @@ test('reads a rotated camera QR marker', async () => {
 
     const result = await readQrFromImage(rotatedPath)
     assert.equal(result?.studentId, '001234')
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('recognizes a damaged QR-like slate as uncertain instead of a portrait', async () => {
+  const fixture = createFixture()
+  const damagedPath = join(fixture.root, 'marker-damaged.png')
+  try {
+    const image = await Jimp.read(fixture.qrPath)
+    const { data, width, height } = image.bitmap
+    const keepFinderCorner = (x: number, y: number) =>
+      (x < width * 0.38 && y < height * 0.38)
+      || (x > width * 0.62 && y < height * 0.38)
+      || (x < width * 0.38 && y > height * 0.62)
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (keepFinderCorner(x, y)) continue
+        const offset = (y * width + x) * 4
+        data[offset] = 255
+        data[offset + 1] = 255
+        data[offset + 2] = 255
+        data[offset + 3] = 255
+      }
+    }
+    await image.write(damagedPath)
+
+    const inspection = await inspectQrImage(damagedPath)
+    assert.equal(inspection.result, null)
+    assert.equal(inspection.possibleQrSlate, true)
+    const rotatedPath = join(fixture.root, 'damaged-rotated.png')
+    await image.rotate(90).write(rotatedPath)
+    const rotatedInspection = await inspectQrImage(rotatedPath)
+    assert.equal(rotatedInspection.result, null)
+    assert.equal(rotatedInspection.possibleQrSlate, true)
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('reads the project and class scope from the existing JSON QR format', async () => {
+  const fixture = createFixture()
+  const jsonPath = join(fixture.root, 'marker-project-scoped.png')
+  try {
+    const qrCodes = await generateStudentQrCodes({
+      projectName: 'School A',
+      className: 'Class 1',
+      firstName: 'Ava',
+      lastName: 'Able',
+      studentId: 'A123456',
+    })
+    writeFileSync(jsonPath, Buffer.from(qrCodes.jsonQr.split(',').at(-1)!, 'base64'))
+
+    const inspection = await inspectQrImage(jsonPath)
+    assert.equal(inspection.result?.studentId, 'A123456')
+    assert.equal(inspection.result?.projectName, 'School A')
+    assert.equal(inspection.result?.className, 'Class 1')
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('reads rotated and reduced-size QR photos from synthetic camera-like variants', async () => {
+  const fixture = createFixture()
+  try {
+    const source = await Jimp.read(fixture.qrPath)
+    const variants = [
+      { name: 'half-size', image: source.clone().resize({ w: 120, h: 120 }) },
+      { name: '180-degree', image: source.clone().rotate(180) },
+      { name: '270-degree', image: source.clone().rotate(270) },
+    ]
+
+    for (const variant of variants) {
+      const variantPath = join(fixture.root, `${variant.name}.png`)
+      await variant.image.write(variantPath)
+      const result = await readQrFromImage(variantPath)
+      assert.equal(result?.studentId, '001234', `${variant.name} QR should decode`)
+    }
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('creates a correctly sized JPEG preview for a captured image', async () => {
+  const fixture = createFixture()
+  try {
+    const thumbnail = await generateThumbnail(fixture.qrPath, 64)
+    assert.ok(thumbnail?.startsWith('data:image/jpeg;base64,'))
+    const image = await Jimp.read(Buffer.from(thumbnail!.split(',').at(-1)!, 'base64'))
+    assert.equal(image.bitmap.width, 64)
+    assert.equal(image.bitmap.height, 64)
   } finally {
     rmSync(fixture.root, { recursive: true, force: true })
   }

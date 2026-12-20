@@ -6,7 +6,12 @@ import { app } from 'electron'
 import { join } from 'path'
 import { mkdirSync } from 'fs'
 import * as schema from './schema'
-import { ensureCaptureTables, ensureLegacyColumns, ensureStudentIdentityConstraint } from './migrations'
+import {
+  ensureBatchQrImportTables,
+  ensureCaptureTables,
+  ensureLegacyColumns,
+  ensureStudentIdentityConstraint,
+} from './migrations'
 import { ensurePhotoSystemLayout, getPhotoSystemLayout } from '../lib/storageLayout'
 
 let _db: ReturnType<typeof drizzle> | null = null
@@ -137,6 +142,7 @@ function initializeSchema(sqlite: Database.Database) {
   ensureLegacyColumns(sqlite)
   ensureStudentIdentityConstraint(sqlite)
   ensureCaptureTables(sqlite)
+  ensureBatchQrImportTables(sqlite)
   ensurePhotoSystemLayout(getPhotoSystemLayout(app.getPath('home')))
 
   sqlite.exec(`

@@ -11,6 +11,7 @@ import { registerProjectSyncHandlers } from './ipc/projectSync'
 import { fetchCurrentSession, registerAuthHandlers } from './ipc/auth'
 import { registerCloudHandlers } from './ipc/cloud'
 import { registerWirelessSpoolHandlers, stopWirelessSpoolForShutdown } from './ipc/wirelessSpool'
+import { registerBatchQrImportHandlers } from './ipc/batchQrImport'
 import { registerUpdateHandlers, scheduleUpdateCheck } from './ipc/updates'
 import { getDb } from './db'
 import { registerLocalPreviewProtocol, registerLocalPreviewScheme } from './lib/localPreviewProtocol'
@@ -121,6 +122,7 @@ app.whenReady().then(() => {
   registerAuthHandlers()
   registerCloudHandlers()
   registerWirelessSpoolHandlers()
+  registerBatchQrImportHandlers()
 
   const mainWindow = createWindow()
   monitorRetirement(mainWindow)

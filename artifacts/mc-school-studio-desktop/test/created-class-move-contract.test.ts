@@ -29,15 +29,19 @@ function handlerBetween(source: string, start: string, end: string) {
 test("photographer-created classes use the normal folder, group, and cloud identity path", () => {
   const createHandler = handlerBetween(projectsSource, "ipcMain.handle(\n    'classes:create'", "ipcMain.handle(\n    'students:create'");
   const moveHandler = handlerBetween(projectsSource, "ipcMain.handle(\n    'students:move'", "ipcMain.handle(\n    'students:list'");
+  const moveHelper = handlerBetween(projectsSource, "async function moveLocalStudentsToClass(", "function enrichProject(");
   assert.match(createHandler, /classesTable/);
   assert.match(createHandler, /prepareProjectFolders/);
   assert.match(createHandler, /reconcileDefaultGroups/);
   assert.match(createHandler, /syncClassCloudIdentity/);
-  assert.match(moveHandler, /\.set\(\{ classId: destination\.id, updatedAt:/);
-  assert.match(moveHandler, /prepareProjectFolders/);
-  assert.match(moveHandler, /reconcileDefaultGroups/);
+  assert.match(moveHandler, /moveLocalStudentsToClass\(input\.projectId, destination, \[existing\.id\]\)/);
   assert.match(moveHandler, /syncStudentCloudIdentity/);
-  assert.doesNotMatch(moveHandler, /delete\(groupMembersTable|update\(capturesTable|delete\(capturesTable|update\(studentPhotosTable/);
+  assert.match(moveHelper, /prepareProjectFolders/);
+  assert.match(moveHelper, /reconcileDefaultGroups/);
+  assert.match(moveHelper, /classId: destination\.id/);
+  assert.match(moveHelper, /delete\(groupMembersTable\)/);
+  assert.match(moveHelper, /update\(capturesTable\)/);
+  assert.doesNotMatch(moveHelper, /delete\(capturesTable|delete\(studentPhotosTable/);
 });
 
 test("offline/reconnect and renderer contracts keep classes usable for normal capture", () => {
@@ -46,7 +50,7 @@ test("offline/reconnect and renderer contracts keep classes usable for normal ca
   assert.match(uploadSource, /retryPendingRosterCloudIdentities/);
   assert.match(
     uploadSource,
-    /const students = db\.select\(\{ id: studentsTable\.id, projectId: studentsTable\.projectId \}\)[\s\S]*?\.where\(isNull\(studentsTable\.cloudId\)\)/,
+    /const students = db\.select\(\{ id: studentsTable\.id, projectId: studentsTable\.projectId \}\)[\s\S]*?\.where\(or\(isNull\(studentsTable\.cloudId\), eq\(studentsTable\.classSyncPending, true\)\)\)/,
   );
   assert.match(uploadSource, /pendingRosterIdentityRetry/);
   assert.match(uploadSource, /for \(const student of students\)/);

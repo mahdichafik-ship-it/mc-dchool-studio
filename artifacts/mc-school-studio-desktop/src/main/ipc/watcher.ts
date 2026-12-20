@@ -4,15 +4,20 @@ import { existsSync, mkdirSync } from 'fs'
 import { copyFile, mkdir, stat as statFile, unlink } from 'fs/promises'
 import { basename, dirname, extname, join, parse, resolve } from 'path'
 import { and, eq } from 'drizzle-orm'
+import { exiftool } from 'exiftool-vendored'
 import { getDb, getPhotosDir } from '../db'
 import {
   capturesTable,
   classesTable,
+  imageFilesTable,
   photosTable,
   projectsTable,
   qrMarkersTable,
   studentsTable,
   groupsTable,
+  wirelessAssignmentEventsTable,
+  wirelessAssignmentQueueTable,
+  wirelessStudentSelectionEventsTable,
 } from '../db/schema'
 import { getSetting, notifyLiveUploadJobQueued, setSetting } from './upload'
 import {
@@ -40,6 +45,8 @@ import {
   advanceSequence,
   clearManualStudent,
   createSequenceState,
+  getCameraSequenceState,
+  getWirelessSpoolCameraId,
   registerCapturePath,
   resolveQueuedPortraitTarget,
   snapshotCaptureTarget,
@@ -58,6 +65,7 @@ import type {
   ImagePipelineRendererStage,
   Photo,
   Student,
+  WirelessSelectionChangedEvent,
 } from '../../shared/types'
 import {
   createWatchedPhotoStore,
@@ -81,9 +89,23 @@ import {
 import { NewestLivePreviewScheduler } from '../lib/livePreviewScheduler'
 import { resolveWatchFolders } from '../lib/watchFolders'
 import { persistRawAtMarkerBoundary } from '../lib/rawMarkerPersistence'
+import { stopWirelessSpoolForProject, stopWirelessSpoolForShutdown } from './wirelessSpool'
+import {
+  decideWirelessPortraitAssignment,
+  WIRELESS_CAMERA_CLOCK_SKEW_LIMIT_MS,
+} from '../lib/wirelessAssignmentSafety'
+import {
+  DEFAULT_WIRELESS_ASSIGNMENT_GRACE_MS,
+  WIRELESS_FUTURE_CLOCK_SKEW_MS,
+  WIRELESS_MAX_TRANSFER_AGE_MS,
+  resolveWirelessStudentSelection,
+  type WirelessStudentSelectionEvent as SelectionTimelineEvent,
+} from '../lib/wirelessSelectionAssignment'
 
 const FLUSH_DELAY_MS = 50
+const WIRELESS_REORDER_WINDOW_MS = 2_000
 const MARKER_MATE_TOLERANCE_MS = 120_000
+const wirelessAssignmentTimers = new Map<string, NodeJS.Timeout>()
 
 function markerMateSettingKey(projectId: number, fileName: string): string {
   return `qr_marker_mates:${projectId}:${encodeURIComponent(normalizeBaseFilename(fileName))}`
@@ -142,6 +164,14 @@ interface WatchSession {
   previewScheduler: NewestLivePreviewScheduler
   seenPaths: Set<string>
   sequenceState: SequenceState
+  cameraSequenceStates: Map<string, SequenceState>
+  wirelessPendingFiles: Map<string, Array<{
+    filePath: string
+    diagnosticId: string
+    target: ReturnType<typeof snapshotCaptureTarget>
+    receivedAtMs: number
+  }>>
+  wirelessFlushTimers: Map<string, NodeJS.Timeout>
   nextArrivalOrder: number
   orderedCaptures: OrderedCaptureQueue<CaptureFile>
   awaitDurability: boolean
@@ -156,6 +186,9 @@ interface EnqueueCaptureOptions {
   arrivalOrder?: number
   selectedGroupId?: number | null
   strictStudentOwnership?: boolean
+  cameraId?: string
+  wirelessReceivedAtMs?: number
+  deferFlush?: boolean
   processImmediately?: boolean
 }
 
@@ -184,24 +217,116 @@ function createWatchSession(
     previewScheduler: new NewestLivePreviewScheduler(),
     seenPaths: new Set(),
     sequenceState,
+    cameraSequenceStates: new Map(),
+    wirelessPendingFiles: new Map(),
+    wirelessFlushTimers: new Map(),
     nextArrivalOrder: 0,
     orderedCaptures: new OrderedCaptureQueue<CaptureFile>(),
     awaitDurability,
   }
 }
 
+function sequenceStateForCamera(
+  session: WatchSession,
+  cameraId: string | undefined,
+): SequenceState {
+  if (!cameraId) return session.sequenceState
+  return getCameraSequenceState(
+    session.cameraSequenceStates,
+    cameraId,
+    session.sequenceState.manualStudentId,
+  )
+}
+
+function sequenceStateForCapture(session: WatchSession, capture: CaptureFile): SequenceState {
+  return sequenceStateForCamera(session, capture.cameraId)
+}
+
+function wirelessCameraIdFromPath(filePath: string): string | undefined {
+  return getWirelessSpoolCameraId(filePath)
+}
+
+async function flushWirelessCameraBatch(
+  projectId: number,
+  session: WatchSession,
+  cameraId: string,
+): Promise<void> {
+  const timer = session.wirelessFlushTimers.get(cameraId)
+  if (timer) clearTimeout(timer)
+  session.wirelessFlushTimers.delete(cameraId)
+  const files = session.wirelessPendingFiles.get(cameraId)?.splice(0) ?? []
+  session.wirelessPendingFiles.delete(cameraId)
+  if (files.length === 0) return
+
+  const completions = files.map((file) => {
+    const task = enqueueCapture(projectId, file.filePath, file.diagnosticId, {
+      session,
+      cameraId,
+      selectedStudentId: file.target.source === 'manual' ? file.target.studentId : null,
+      assignmentSource: file.target.source === 'manual' ? 'manual' : 'none',
+      wirelessReceivedAtMs: file.receivedAtMs,
+      deferFlush: true,
+    })
+    let completion: Promise<void>
+    completion = task
+      .then(() => undefined)
+      .catch((error) => {
+        console.error(`[Watcher] Could not queue wireless capture ${file.filePath}`, error)
+      })
+      .finally(() => session.pendingEnqueues.delete(completion))
+    session.pendingEnqueues.add(completion)
+    return completion
+  })
+  await Promise.all(completions)
+  if (session.pendingFiles.length > 0) scheduleFlush(projectId)
+}
+
+function queueWirelessCapture(
+  projectId: number,
+  session: WatchSession,
+  cameraId: string,
+  filePath: string,
+  diagnosticId: string,
+): void {
+  const sequenceState = sequenceStateForCamera(session, cameraId)
+  const pending = session.wirelessPendingFiles.get(cameraId) ?? []
+  pending.push({
+    filePath,
+    diagnosticId,
+    target: snapshotCaptureTarget(sequenceState, pendingManualTargets.get(projectId)),
+    receivedAtMs: Date.now(),
+  })
+  session.wirelessPendingFiles.set(cameraId, pending)
+  if (!session.wirelessFlushTimers.has(cameraId)) {
+    const timer = setTimeout(() => {
+      void flushWirelessCameraBatch(projectId, session, cameraId).catch((error) => {
+        console.error(`[Watcher] Could not flush wireless camera ${cameraId}`, error)
+      })
+    }, WIRELESS_REORDER_WINDOW_MS)
+    session.wirelessFlushTimers.set(cameraId, timer)
+  }
+}
+
 export async function stopAllWatchersForRetirement(): Promise<void> {
   desktopRetiring = true
+  await stopWirelessSpoolForShutdown()
+  for (const timer of wirelessAssignmentTimers.values()) clearTimeout(timer)
+  wirelessAssignmentTimers.clear()
   // Drop ingestion uses isolated sessions rather than entries in `watchers`.
   // Retirement must wait for those sessions too, otherwise the database and
   // managed originals could be removed while a drop is still copying them.
   await drainDroppedCaptureBatches()
-  const sessions = [...watchers.values()]
+  const sessionEntries = [...watchers.entries()]
+  const sessions = sessionEntries.map(([, session]) => session)
   watchers.clear()
-  for (const session of sessions) {
+  for (const [projectId, session] of sessionEntries) {
     if (session.flushTimer) clearTimeout(session.flushTimer)
     session.flushTimer = null
     session.pendingFiles = []
+    for (const timer of session.wirelessFlushTimers.values()) clearTimeout(timer)
+    session.wirelessFlushTimers.clear()
+    await Promise.all([...session.wirelessPendingFiles.keys()].map((cameraId) =>
+      flushWirelessCameraBatch(projectId, session, cameraId)))
     await Promise.allSettled([...session.pendingEnqueues])
   }
   await Promise.allSettled(
@@ -226,6 +351,8 @@ export async function stopAllWatchersForShutdown(): Promise<void> {
   if (failures.length > 0) {
     throw new AggregateError(failures, 'One or more Watch Folder sessions failed to drain')
   }
+  for (const timer of wirelessAssignmentTimers.values()) clearTimeout(timer)
+  wirelessAssignmentTimers.clear()
   await drainDroppedCaptureBatches()
 }
 
@@ -290,6 +417,530 @@ function captureTimestamp(stat: Awaited<ReturnType<typeof statFile>>): number {
   if (Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0) return stat.birthtimeMs
   if (Number.isFinite(stat.mtimeMs) && stat.mtimeMs > 0) return stat.mtimeMs
   return Date.now()
+}
+
+async function wirelessCaptureTimestamp(
+  filePath: string,
+  stat: Awaited<ReturnType<typeof statFile>>,
+  cameraId: string | undefined,
+): Promise<{ capturedAtMs: number; exifCapturedAtMs: number | null }> {
+  const fallback = captureTimestamp(stat)
+  if (!cameraId) return { capturedAtMs: fallback, exifCapturedAtMs: null }
+  try {
+    const metadata = await exiftool.read(filePath)
+    const captureDate = metadata.DateTimeOriginal
+    const timestamp = captureDate?.toMillis()
+    return typeof timestamp === 'number' && Number.isFinite(timestamp)
+      ? { capturedAtMs: timestamp, exifCapturedAtMs: timestamp }
+      : { capturedAtMs: fallback, exifCapturedAtMs: null }
+  } catch {
+    return { capturedAtMs: fallback, exifCapturedAtMs: null }
+  }
+}
+
+function wirelessAssignmentTimerKey(projectId: number, cameraId: string): string {
+  return `${projectId}:${cameraId}`
+}
+
+function wirelessAssignmentGraceMs(projectId: number): number {
+  const configured = Number(getSetting(`wireless_assignment_grace_ms:${projectId}`))
+  return [15_000, 30_000, 45_000, 60_000].includes(configured)
+    ? configured
+    : DEFAULT_WIRELESS_ASSIGNMENT_GRACE_MS
+}
+
+function readWirelessSelectionEvents(
+  projectId: number,
+): SelectionTimelineEvent[] {
+  return getDb().select().from(wirelessStudentSelectionEventsTable)
+    .where(eq(wirelessStudentSelectionEventsTable.projectId, projectId))
+    .all()
+    .map((event) => ({
+      id: event.id,
+      cameraId: event.cameraId,
+      studentId: event.studentId,
+      mode: event.mode,
+      selectedAtMs: event.selectedAtMs,
+    }))
+}
+
+function currentWirelessSelection(
+  events: SelectionTimelineEvent[],
+  cameraId: string,
+  nowMs = Date.now(),
+): SelectionTimelineEvent | null {
+  return events
+    .filter((event) =>
+      (event.cameraId === '*' || event.cameraId === cameraId)
+      && event.selectedAtMs <= nowMs)
+    .sort((left, right) =>
+      left.selectedAtMs - right.selectedAtMs
+      || Number(left.cameraId === cameraId) - Number(right.cameraId === cameraId)
+      || left.id - right.id)
+    .at(-1) ?? null
+}
+
+function recordWirelessSelection(
+  projectId: number,
+  cameraId: string,
+  studentId: number | null,
+  selectedAtMs = Date.now(),
+): SelectionTimelineEvent {
+  const db = getDb()
+  const createdAt = new Date().toISOString()
+  const mode = studentId === null ? 'qr' : 'selection'
+  const row = db.insert(wirelessStudentSelectionEventsTable).values({
+    projectId,
+    cameraId,
+    studentId,
+    mode,
+    selectedAtMs,
+    createdAt,
+  }).returning().get()
+  getMainWindow()?.webContents.send('wirelessSelection:changed', {
+    projectId,
+    cameraId,
+    studentId,
+    mode,
+    selectedAtMs,
+  } satisfies WirelessSelectionChangedEvent)
+  const pendingCameras = new Set(getDb().select({
+    cameraId: wirelessAssignmentQueueTable.cameraId,
+  }).from(wirelessAssignmentQueueTable).where(and(
+    eq(wirelessAssignmentQueueTable.projectId, projectId),
+    eq(wirelessAssignmentQueueTable.state, 'pending'),
+  )).all().map((item) => item.cameraId))
+  for (const pendingCameraId of pendingCameras) {
+    void resolveWirelessAssignments(projectId, pendingCameraId).catch((error) => {
+      console.error(`[Watcher] Could not resolve selections for ${pendingCameraId}`, error)
+      scheduleWirelessAssignmentResolution(projectId, pendingCameraId)
+    })
+  }
+  return {
+    id: row.id,
+    cameraId: row.cameraId,
+    studentId: row.studentId,
+    mode: row.mode,
+    selectedAtMs: row.selectedAtMs,
+  }
+}
+
+function clearWirelessAssignmentTimer(projectId: number, cameraId: string): void {
+  const key = wirelessAssignmentTimerKey(projectId, cameraId)
+  const timer = wirelessAssignmentTimers.get(key)
+  if (timer) clearTimeout(timer)
+  wirelessAssignmentTimers.delete(key)
+}
+
+function insertWirelessAssignmentEvent(
+  db: ReturnType<typeof getDb>,
+  input: {
+    projectId: number
+    cameraId: string
+    photoId?: number | null
+    fileName: string
+    eventType: 'hold' | 'late_qr_resolution' | 'manual_assignment' | 'uncertain' | 'qr_marker'
+    fromStudentId?: number | null
+    toStudentId?: number | null
+    details?: string
+    eventAt?: string
+  },
+): void {
+  db.insert(wirelessAssignmentEventsTable).values({
+    ...input,
+    photoId: input.photoId ?? null,
+    fromStudentId: input.fromStudentId ?? null,
+    toStudentId: input.toStudentId ?? null,
+    details: input.details ?? null,
+    eventAt: input.eventAt ?? new Date().toISOString(),
+  }).run()
+}
+
+function publishWirelessAssignmentUpdate(
+  win: BrowserWindow | null,
+  projectId: number,
+  photoId: number,
+): void {
+  win?.webContents.send('photo:unmatched', {
+    projectId,
+    photoId,
+    filePath: '',
+    fileName: '',
+    reason: 'Wireless capture assignment status changed.',
+  })
+}
+
+function scheduleWirelessAssignmentResolution(
+  projectId: number,
+  cameraId: string,
+): void {
+  const db = getDb()
+  const pending = db.select({
+    createdAt: wirelessAssignmentQueueTable.createdAt,
+  }).from(wirelessAssignmentQueueTable).where(and(
+    eq(wirelessAssignmentQueueTable.projectId, projectId),
+    eq(wirelessAssignmentQueueTable.cameraId, cameraId),
+    eq(wirelessAssignmentQueueTable.state, 'pending'),
+  )).all()
+  clearWirelessAssignmentTimer(projectId, cameraId)
+  if (pending.length === 0) return
+
+  const earliestDeadline = Math.min(...pending.map((row) =>
+    Date.parse(row.createdAt) + wirelessAssignmentGraceMs(projectId)))
+  const delay = Math.max(1_000, earliestDeadline - Date.now())
+  const key = wirelessAssignmentTimerKey(projectId, cameraId)
+  const timer = setTimeout(() => {
+    wirelessAssignmentTimers.delete(key)
+    void resolveWirelessAssignments(projectId, cameraId).catch((error) => {
+      console.error(`[Watcher] Could not resolve wireless assignments for ${key}`, error)
+      scheduleWirelessAssignmentResolution(projectId, cameraId)
+    })
+  }, delay)
+  timer.unref?.()
+  wirelessAssignmentTimers.set(key, timer)
+}
+
+async function assignWirelessPortrait(
+  db: ReturnType<typeof getDb>,
+  assignment: typeof wirelessAssignmentQueueTable.$inferSelect,
+  student: typeof studentsTable.$inferSelect,
+  resolution: { mode: 'qr' | 'selection'; evidenceAt: string },
+  win: BrowserWindow | null,
+): Promise<void> {
+  const photo = db.select().from(photosTable)
+    .where(eq(photosTable.id, assignment.photoId)).get()
+  const project = db.select().from(projectsTable)
+    .where(eq(projectsTable.id, assignment.projectId)).get()
+  if (!photo || !project || project.finishedAt) {
+    const reason = project?.finishedAt
+      ? 'Project is finished; this capture needs manual review.'
+      : 'The local photo record is no longer available.'
+    db.update(wirelessAssignmentQueueTable)
+      .set({ state: 'uncertain', reason, updatedAt: new Date().toISOString() })
+      .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+      .run()
+    insertWirelessAssignmentEvent(db, {
+      projectId: assignment.projectId,
+      cameraId: assignment.cameraId,
+      photoId: assignment.photoId,
+      fileName: assignment.fileName,
+      eventType: 'uncertain',
+      toStudentId: student.id,
+      details: reason,
+    })
+    publishWirelessAssignmentUpdate(win, assignment.projectId, assignment.photoId)
+    return
+  }
+
+  const capture = db.select().from(capturesTable)
+    .where(eq(capturesTable.legacyPhotoId, photo.id)).get()
+  const imageFiles = capture
+    ? db.select().from(imageFilesTable)
+      .where(eq(imageFilesTable.captureId, capture.id)).all()
+    : []
+  if (photo.uploadStatus || photo.fileUrl || imageFiles.some((file) =>
+    file.uploadStatus || file.fileUrl)) {
+    const reason = 'The capture started cloud synchronization before sequence resolution; manual review is required.'
+    db.update(wirelessAssignmentQueueTable)
+      .set({ state: 'uncertain', reason, updatedAt: new Date().toISOString() })
+      .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+      .run()
+    insertWirelessAssignmentEvent(db, {
+      projectId: assignment.projectId,
+      cameraId: assignment.cameraId,
+      photoId: assignment.photoId,
+      fileName: assignment.fileName,
+      eventType: 'uncertain',
+      toStudentId: student.id,
+      details: reason,
+    })
+    publishWirelessAssignmentUpdate(win, assignment.projectId, assignment.photoId)
+    return
+  }
+
+  const destinationDir = join(getPhotosDir(), String(assignment.projectId), student.generatedStudentId)
+  const storedPath = await copyToProjectFolder(photo.filePath, photo.fileName, destinationDir)
+  const updatedAt = new Date().toISOString()
+  db.transaction((tx) => {
+    tx.update(photosTable)
+      .set({ studentId: student.id, filePath: storedPath, isMatched: true })
+      .where(eq(photosTable.id, photo.id))
+      .run()
+    if (capture) {
+      tx.update(capturesTable)
+        .set({
+          studentId: student.id,
+          classId: student.classId,
+          assignmentLocked: false,
+          pairingStatus: 'jpeg_only',
+          updatedAt,
+        })
+        .where(eq(capturesTable.id, capture.id))
+        .run()
+      tx.update(imageFilesTable)
+        .set({ storedPath })
+        .where(eq(imageFilesTable.captureId, capture.id))
+        .run()
+    }
+    tx.update(wirelessAssignmentQueueTable)
+      .set({
+        state: 'assigned',
+        assignedStudentId: student.id,
+        reason: resolution.mode === 'selection'
+          ? 'Assigned from the saved student-selection interval for this camera.'
+          : 'Assigned from the same camera’s EXIF-ordered QR timeline.',
+        updatedAt,
+      })
+      .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+      .run()
+    tx.insert(wirelessAssignmentEventsTable).values({
+      projectId: assignment.projectId,
+      cameraId: assignment.cameraId,
+      photoId: assignment.photoId,
+      fileName: assignment.fileName,
+      eventType: 'late_qr_resolution',
+      fromStudentId: null,
+      toStudentId: student.id,
+      details: resolution.mode === 'selection'
+        ? `Resolved by selection recorded at ${resolution.evidenceAt}; captured ${new Date(assignment.capturedAtMs!).toISOString()}.`
+        : `Resolved by QR marker received at ${resolution.evidenceAt}; captured ${new Date(assignment.capturedAtMs!).toISOString()}.`,
+      eventAt: updatedAt,
+    }).run()
+  })
+
+  const winNow = win ?? getMainWindow()
+  winNow?.webContents.send('photo:reassigned', {
+    photoId: photo.id,
+    projectId: assignment.projectId,
+    fromStudentId: null,
+    toStudentId: student.id,
+  })
+  if (capture) {
+    winNow?.webContents.send('capture:updated', {
+      projectId: assignment.projectId,
+      captureId: capture.id,
+      studentId: student.id,
+    })
+  }
+  notifyLiveUploadJobQueued(assignment.projectId)
+}
+
+async function resolveWirelessAssignments(
+  projectId: number,
+  cameraId: string,
+): Promise<void> {
+  const db = getDb()
+  const win = getMainWindow()
+  const pending = db.select().from(wirelessAssignmentQueueTable).where(and(
+    eq(wirelessAssignmentQueueTable.projectId, projectId),
+    eq(wirelessAssignmentQueueTable.cameraId, cameraId),
+    eq(wirelessAssignmentQueueTable.state, 'pending'),
+  )).all()
+  const markerRows = db.select().from(qrMarkersTable).where(and(
+    eq(qrMarkersTable.projectId, projectId),
+    eq(qrMarkersTable.cameraId, cameraId),
+  )).all()
+  const markers = markerRows.map((marker) => ({
+    id: marker.id,
+    cameraId: marker.cameraId ?? '',
+    studentId: marker.studentId,
+    capturedAtMs: Date.parse(marker.capturedAt),
+    receivedAtMs: Date.parse(marker.receivedAt),
+  }))
+  const selectionEvents = readWirelessSelectionEvents(projectId)
+  const nowMs = Date.now()
+
+  for (const assignment of pending) {
+    const receivedAtMs = assignment.receivedAtMs ?? Date.parse(assignment.createdAt)
+    const selection = resolveWirelessStudentSelection({
+      cameraId,
+      capturedAtMs: assignment.capturedAtMs,
+      receivedAtMs,
+      nowMs,
+      events: selectionEvents,
+    })
+    if (selection.mode === 'uncertain') {
+      db.update(wirelessAssignmentQueueTable)
+        .set({ state: 'uncertain', reason: selection.reason, updatedAt: new Date().toISOString() })
+        .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+        .run()
+      insertWirelessAssignmentEvent(db, {
+        projectId,
+        cameraId,
+        photoId: assignment.photoId,
+        fileName: assignment.fileName,
+        eventType: 'uncertain',
+        details: selection.reason,
+      })
+      publishWirelessAssignmentUpdate(win, projectId, assignment.photoId)
+      continue
+    }
+    if (selection.mode === 'selection') {
+      const student = db.select().from(studentsTable).where(and(
+        eq(studentsTable.projectId, projectId),
+        eq(studentsTable.id, selection.studentId),
+      )).get()
+      if (!student) {
+        const reason = 'The saved student-selection interval points to a student no longer in this project.'
+        db.update(wirelessAssignmentQueueTable)
+          .set({ state: 'uncertain', reason, updatedAt: new Date().toISOString() })
+          .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+          .run()
+        insertWirelessAssignmentEvent(db, {
+          projectId,
+          cameraId,
+          photoId: assignment.photoId,
+          fileName: assignment.fileName,
+          eventType: 'uncertain',
+          details: reason,
+        })
+        publishWirelessAssignmentUpdate(win, projectId, assignment.photoId)
+        continue
+      }
+      const event = selection.event
+      await assignWirelessPortrait(db, assignment, student, {
+        mode: 'selection',
+        evidenceAt: new Date(event.selectedAtMs).toISOString(),
+      }, win)
+      continue
+    }
+
+    const decision = decideWirelessPortraitAssignment({
+      cameraId,
+      capturedAtMs: assignment.capturedAtMs,
+      firstSeenAtMs: Date.parse(assignment.createdAt),
+      nowMs,
+      markers,
+    }, wirelessAssignmentGraceMs(projectId))
+    if (decision.state === 'pending') {
+      if (decision.reason !== assignment.reason) {
+        db.update(wirelessAssignmentQueueTable)
+          .set({ reason: decision.reason, updatedAt: new Date().toISOString() })
+          .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+          .run()
+        publishWirelessAssignmentUpdate(win, projectId, assignment.photoId)
+      }
+      continue
+    }
+    if (decision.state === 'uncertain') {
+      db.update(wirelessAssignmentQueueTable)
+        .set({ state: 'uncertain', reason: decision.reason, updatedAt: new Date().toISOString() })
+        .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+        .run()
+      insertWirelessAssignmentEvent(db, {
+        projectId,
+        cameraId,
+        photoId: assignment.photoId,
+        fileName: assignment.fileName,
+        eventType: 'uncertain',
+        details: decision.reason,
+      })
+      publishWirelessAssignmentUpdate(win, projectId, assignment.photoId)
+      continue
+    }
+    const student = db.select().from(studentsTable).where(and(
+      eq(studentsTable.projectId, projectId),
+      eq(studentsTable.id, decision.marker.studentId),
+    )).get()
+    if (!student) {
+      const reason = 'The QR marker points to a student no longer in this project.'
+      db.update(wirelessAssignmentQueueTable)
+        .set({ state: 'uncertain', reason, updatedAt: new Date().toISOString() })
+        .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
+        .run()
+      insertWirelessAssignmentEvent(db, {
+        projectId,
+        cameraId,
+        photoId: assignment.photoId,
+        fileName: assignment.fileName,
+        eventType: 'uncertain',
+        details: reason,
+      })
+      publishWirelessAssignmentUpdate(win, projectId, assignment.photoId)
+      continue
+    }
+    await assignWirelessPortrait(
+      db,
+      assignment,
+      student,
+      {
+        mode: 'qr',
+        evidenceAt: new Date(decision.marker.receivedAtMs).toISOString(),
+      },
+      win,
+    )
+  }
+
+  scheduleWirelessAssignmentResolution(projectId, cameraId)
+}
+
+function resumeWirelessAssignments(projectId: number): void {
+  const db = getDb()
+  const session = watchers.get(projectId)
+  const selectionEvents = readWirelessSelectionEvents(projectId)
+  const globalSelection = currentWirelessSelection(selectionEvents, '*')
+  if (globalSelection?.mode === 'selection' && globalSelection.studentId !== null) {
+    pendingManualTargets.set(projectId, globalSelection.studentId)
+  } else {
+    pendingManualTargets.delete(projectId)
+  }
+  if (session) {
+    const markerRows = db.select().from(qrMarkersTable)
+      .where(eq(qrMarkersTable.projectId, projectId))
+      .all()
+      .filter((marker) => marker.cameraId !== null)
+    const byCamera = new Map<string, typeof markerRows>()
+    for (const marker of markerRows) {
+      if (!marker.cameraId) continue
+      const cameraMarkers = byCamera.get(marker.cameraId) ?? []
+      cameraMarkers.push(marker)
+      byCamera.set(marker.cameraId, cameraMarkers)
+    }
+    const cameraIds = new Set([
+      ...byCamera.keys(),
+      ...selectionEvents.map((event) => event.cameraId).filter((cameraId) => cameraId !== '*'),
+    ])
+    for (const cameraId of cameraIds) {
+      const state = sequenceStateForCamera(session, cameraId)
+      const selection = currentWirelessSelection(selectionEvents, cameraId)
+      if (selection?.mode === 'selection' && selection.studentId !== null) {
+        setManualStudent(state, selection.studentId)
+      } else {
+        clearManualStudent(state)
+        const markers = byCamera.get(cameraId) ?? []
+        const latest = [...markers].sort((left, right) =>
+          Date.parse(left.capturedAt) - Date.parse(right.capturedAt) || left.id - right.id).at(-1)
+        state.activeStudentId = latest?.studentId ?? null
+      }
+    }
+    const globalStudentId = globalSelection?.mode === 'selection'
+      ? globalSelection.studentId
+      : null
+    if (globalStudentId !== null) setManualStudent(session.sequenceState, globalStudentId)
+    else clearManualStudent(session.sequenceState)
+  }
+  const activeStudentId = pendingManualTargets.get(projectId)
+    ?? session?.sequenceState.activeStudentId
+    ?? null
+  emitActiveStudentChanged(
+    projectId,
+    activeStudentId,
+    activeStudentId === null
+      ? 'none'
+      : pendingManualTargets.has(projectId) ? 'manual' : 'qr',
+  )
+  const cameraIds = new Set(db.select({
+    cameraId: wirelessAssignmentQueueTable.cameraId,
+  }).from(wirelessAssignmentQueueTable).where(and(
+    eq(wirelessAssignmentQueueTable.projectId, projectId),
+    eq(wirelessAssignmentQueueTable.state, 'pending'),
+  )).all().map((row) => row.cameraId))
+  for (const cameraId of cameraIds) {
+    void resolveWirelessAssignments(projectId, cameraId).catch((error) => {
+      console.error(`[Watcher] Could not restore wireless camera queue ${cameraId}`, error)
+      scheduleWirelessAssignmentResolution(projectId, cameraId)
+    })
+  }
 }
 
 function toStudentEvent(
@@ -506,6 +1157,7 @@ async function handleQrMarker(
   win: BrowserWindow | null,
   qrResult: QrResult,
 ): Promise<CaptureProcessingStatus> {
+  const sequenceState = sequenceStateForCapture(session, capture)
   rememberQrMarkerMate(projectId, capture)
   const normalizedQrStudentId = qrResult.studentId.trim().toLocaleLowerCase()
   const student = db
@@ -516,7 +1168,7 @@ async function handleQrMarker(
     .find((candidate) =>
       candidate.generatedStudentId.trim().toLocaleLowerCase() === normalizedQrStudentId)
 
-  const decision = advanceSequence(session.sequenceState, {
+  const decision = advanceSequence(sequenceState, {
     kind: 'marker',
     studentId: student?.id ?? null,
     reference: qrResult.studentId,
@@ -547,6 +1199,134 @@ async function handleQrMarker(
   emitActiveStudentChanged(projectId, student.id, 'qr')
   console.log(`[Watcher] QR marker ${capture.fileName} → ${student.firstName} ${student.lastName}`)
   return 'imported'
+}
+
+async function handleWirelessQrMarker(
+  projectId: number,
+  capture: CaptureFile,
+  session: WatchSession,
+  db: ReturnType<typeof getDb>,
+  win: BrowserWindow | null,
+  qrResult: QrResult,
+): Promise<CaptureProcessingStatus> {
+  const cameraId = capture.cameraId
+  if (!cameraId) return 'unmatched'
+  if (!Number.isFinite(capture.wirelessExifCapturedAtMs)) {
+    const reason = 'QR marker has no readable EXIF capture time; portraits from this camera will not be guessed.'
+    recordUnmatched(db, win, projectId, capture, reason, {
+      cameraId,
+      capturedAtMs: null,
+      receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
+      initialState: 'uncertain',
+    })
+    return 'unmatched'
+  }
+  const receivedAtMs = capture.wirelessReceivedAtMs ?? Date.now()
+  const markerTimeMs = capture.wirelessExifCapturedAtMs!
+  if (
+    Math.abs(Date.now() - markerTimeMs) > WIRELESS_CAMERA_CLOCK_SKEW_LIMIT_MS
+    || markerTimeMs > receivedAtMs + WIRELESS_FUTURE_CLOCK_SKEW_MS
+    || receivedAtMs - markerTimeMs > WIRELESS_MAX_TRANSFER_AGE_MS
+  ) {
+    const reason = 'QR marker EXIF time is inconsistent with Mac receipt time; verify the camera clock.'
+    recordUnmatched(db, win, projectId, capture, reason, {
+      cameraId,
+      capturedAtMs: capture.wirelessExifCapturedAtMs!,
+      receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
+      initialState: 'uncertain',
+    })
+    return 'unmatched'
+  }
+
+  const normalizedQrStudentId = qrResult.studentId.trim().toLocaleLowerCase()
+  const student = db
+    .select()
+    .from(studentsTable)
+    .where(eq(studentsTable.projectId, projectId))
+    .all()
+    .find((candidate) =>
+      candidate.generatedStudentId.trim().toLocaleLowerCase() === normalizedQrStudentId)
+
+  if (!student) {
+    const reason = `QR marker "${qrResult.studentId}" does not match a student in this project.`
+    recordUnmatched(db, win, projectId, capture, reason, {
+      cameraId,
+      capturedAtMs: capture.wirelessExifCapturedAtMs,
+      receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
+      initialState: 'uncertain',
+    })
+    return 'unmatched'
+  }
+
+  rememberQrMarkerMate(projectId, capture)
+  const marker = await persistQrMarker(db, projectId, student, capture, cameraId)
+  insertWirelessAssignmentEvent(db, {
+    projectId,
+    cameraId,
+    fileName: capture.fileName,
+    eventType: 'qr_marker',
+    toStudentId: student.id,
+    details: `Capture time ${new Date(capture.wirelessExifCapturedAtMs!).toISOString()}.`,
+  })
+  const cameraState = sequenceStateForCamera(session, cameraId)
+  if (cameraState.manualStudentId === null) {
+    const latestMarker = db.select().from(qrMarkersTable).where(and(
+      eq(qrMarkersTable.projectId, projectId),
+      eq(qrMarkersTable.cameraId, cameraId),
+    )).all().sort((left, right) =>
+      Date.parse(left.capturedAt) - Date.parse(right.capturedAt) || left.id - right.id).at(-1)
+    cameraState.activeStudentId = latestMarker?.studentId ?? null
+  }
+
+  win?.webContents.send('photo:marker', {
+    markerId: marker.id,
+    fileName: capture.fileName,
+    capturedAt: new Date(capture.wirelessExifCapturedAtMs!).toISOString(),
+    student: toStudentEvent(db, student),
+  })
+  console.log(
+    `[Watcher] Wireless QR marker ${capture.fileName} (${cameraId}) → ${student.firstName} ${student.lastName}`,
+  )
+  await resolveWirelessAssignments(projectId, cameraId)
+  return 'imported'
+}
+
+async function handleWirelessCapture(
+  projectId: number,
+  capture: CaptureFile,
+  session: WatchSession,
+  db: ReturnType<typeof getDb>,
+): Promise<CaptureProcessingStatus> {
+  const win = getMainWindow()
+  const cameraId = capture.cameraId
+  if (!cameraId) return 'unmatched'
+  const qrResult = await readQrFromImage(capture.filePath, capture.sourceBuffer)
+  if (qrResult) {
+    return handleWirelessQrMarker(projectId, capture, session, db, win, qrResult)
+  }
+
+  const timestamp = capture.wirelessExifCapturedAtMs
+  const nowMs = Date.now()
+  const invalidClock = Number.isFinite(timestamp)
+    && Math.abs(nowMs - (timestamp as number)) > WIRELESS_CAMERA_CLOCK_SKEW_LIMIT_MS
+  const initialState = !Number.isFinite(timestamp) || invalidClock
+    ? 'uncertain'
+    : 'pending'
+  const reason = !Number.isFinite(timestamp)
+    ? 'EXIF capture time is missing or unreadable; student assignment was not guessed.'
+    : invalidClock
+      ? 'Camera time differs from the Desktop clock by more than 24 hours.'
+      : 'Waiting for the saved student-selection or same-camera QR timeline.'
+  recordUnmatched(db, win, projectId, capture, reason, {
+    cameraId,
+    capturedAtMs: Number.isFinite(timestamp) ? timestamp as number : null,
+    receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
+    initialState,
+  })
+  if (initialState === 'pending') {
+    await resolveWirelessAssignments(projectId, cameraId)
+  }
+  return 'unmatched'
 }
 
 function createCaptureStore(
@@ -657,8 +1437,14 @@ export function registerWatcherHandlers() {
       // Capture identity synchronously with the filesystem event. Waiting for
       // file stability before taking this snapshot lets a fast roster click
       // move a JPEG/RAW into the next student's folder.
+      const cameraId = wirelessCameraIdFromPath(filePath)
+      if (cameraId) {
+        queueWirelessCapture(projectId, session, cameraId, filePath, diagnosticId)
+        return
+      }
+      const sequenceState = sequenceStateForCamera(session, cameraId)
       const target = snapshotCaptureTarget(
-        session.sequenceState,
+        sequenceState,
         pendingManualTargets.get(projectId),
       )
       const arrivalOrder = session.nextArrivalOrder++
@@ -666,6 +1452,7 @@ export function registerWatcherHandlers() {
       const enqueueTask = enqueueCapture(projectId, filePath, diagnosticId, {
         selectedStudentId: target.studentId,
         assignmentSource: target.source,
+        cameraId,
         arrivalOrder,
         selectedGroupId: pendingGroupTargets.get(projectId) ?? null,
       })
@@ -704,6 +1491,7 @@ export function registerWatcherHandlers() {
       watcher.once('error', handleStartupError)
     })
 
+    resumeWirelessAssignments(projectId)
     console.log(
       `[Watcher] Started ${watchFolders.mode} watching for project ${projectId}: ${watchFolders.paths.join(', ')}`,
     )
@@ -722,7 +1510,14 @@ export function registerWatcherHandlers() {
     'watcher:getActiveStudent',
     (_e, { projectId }: { projectId: number }): number | null => {
       const session = watchers.get(projectId)
-      return pendingManualTargets.get(projectId) ?? session?.sequenceState.activeStudentId ?? null
+      const savedGlobalSelection = currentWirelessSelection(
+        readWirelessSelectionEvents(projectId),
+        '*',
+      )
+      return pendingManualTargets.get(projectId)
+        ?? (savedGlobalSelection?.mode === 'selection' ? savedGlobalSelection.studentId : null)
+        ?? session?.sequenceState.activeStudentId
+        ?? null
     },
   )
 
@@ -732,15 +1527,27 @@ export function registerWatcherHandlers() {
       if (studentId !== null) {
         const student = findProjectStudent(db, projectId, studentId)
         if (!student) throw new Error('Student does not belong to this project')
+        recordWirelessSelection(projectId, '*', studentId)
         pendingManualTargets.set(projectId, studentId)
         pendingGroupTargets.delete(projectId)
         const session = watchers.get(projectId)
-        if (session) setManualStudent(session.sequenceState, studentId)
+        if (session) {
+          setManualStudent(session.sequenceState, studentId)
+          for (const state of session.cameraSequenceStates.values()) {
+            setManualStudent(state, studentId)
+          }
+        }
       } else {
+        recordWirelessSelection(projectId, '*', null)
         pendingManualTargets.delete(projectId)
         pendingGroupTargets.delete(projectId)
         const session = watchers.get(projectId)
-        if (session) clearManualStudent(session.sequenceState)
+        if (session) {
+          clearManualStudent(session.sequenceState)
+          for (const state of session.cameraSequenceStates.values()) {
+            clearManualStudent(state)
+          }
+        }
       }
 
       emitActiveStudentChanged(projectId, studentId, studentId === null ? 'none' : 'manual')
@@ -749,11 +1556,102 @@ export function registerWatcherHandlers() {
   )
 
   ipcMain.handle(
+    'watcher:setWirelessStudent',
+    (_e, input: { projectId?: unknown; cameraId?: unknown; studentId?: unknown }) => {
+      if (
+        !Number.isInteger(input?.projectId)
+        || typeof input.cameraId !== 'string'
+        || !/^[A-Za-z0-9_-]{1,64}$/.test(input.cameraId)
+        || (input.studentId !== null && !Number.isInteger(input.studentId))
+      ) {
+        throw new Error('Choose a valid camera and student')
+      }
+      const projectId = input.projectId as number
+      const cameraId = input.cameraId
+      const studentId = input.studentId as number | null
+      if (studentId !== null && !findProjectStudent(db, projectId, studentId)) {
+        throw new Error('Student does not belong to this project')
+      }
+      const event = recordWirelessSelection(projectId, cameraId, studentId)
+      const session = watchers.get(projectId)
+      if (session) {
+        const cameraState = sequenceStateForCamera(session, cameraId)
+        if (studentId === null) clearManualStudent(cameraState)
+        else setManualStudent(cameraState, studentId)
+      }
+      return {
+        cameraId,
+        studentId,
+        mode: event.mode,
+        selectedAtMs: event.selectedAtMs,
+      }
+    },
+  )
+
+  ipcMain.handle(
+    'watcher:getWirelessSelections',
+    (_e, input: { projectId?: unknown; cameraIds?: unknown }) => {
+      if (
+        !Number.isInteger(input?.projectId)
+        || !Array.isArray(input.cameraIds)
+        || input.cameraIds.length > 4
+        || input.cameraIds.some((cameraId) =>
+          typeof cameraId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(cameraId))
+      ) {
+        throw new Error('Provide a project and its Wireless Spool camera IDs')
+      }
+      const projectId = input.projectId as number
+      const events = readWirelessSelectionEvents(projectId)
+      return Object.fromEntries((input.cameraIds as string[]).map((cameraId) => {
+        const event = currentWirelessSelection(events, cameraId)
+        return [cameraId, {
+          studentId: event?.mode === 'selection' ? event.studentId : null,
+          mode: event?.mode ?? 'qr',
+          selectedAtMs: event?.selectedAtMs ?? null,
+        }]
+      }))
+    },
+  )
+
+  ipcMain.handle(
+    'watcher:getWirelessAssignmentGrace',
+    (_e, input: { projectId?: unknown }) => {
+      if (!Number.isInteger(input?.projectId)) throw new Error('Choose a valid project')
+      return wirelessAssignmentGraceMs(input.projectId as number)
+    },
+  )
+
+  ipcMain.handle(
+    'watcher:setWirelessAssignmentGrace',
+    (_e, input: { projectId?: unknown; graceMs?: unknown }) => {
+      if (!Number.isInteger(input?.projectId)) throw new Error('Choose a valid project')
+      if (![15_000, 30_000, 45_000, 60_000].includes(input.graceMs as number)) {
+        throw new Error('Choose a late-transfer window of 15, 30, 45, or 60 seconds')
+      }
+      const graceMs = input.graceMs as number
+      setSetting(`wireless_assignment_grace_ms:${input.projectId}`, String(graceMs))
+      const pendingCameras = new Set(db.select({
+        cameraId: wirelessAssignmentQueueTable.cameraId,
+      }).from(wirelessAssignmentQueueTable).where(and(
+        eq(wirelessAssignmentQueueTable.projectId, input.projectId as number),
+        eq(wirelessAssignmentQueueTable.state, 'pending'),
+      )).all().map((row) => row.cameraId))
+      for (const cameraId of pendingCameras) scheduleWirelessAssignmentResolution(input.projectId as number, cameraId)
+      return graceMs
+    },
+  )
+
+  ipcMain.handle(
     'watcher:getActiveTarget',
     (_e, { projectId }: { projectId: number }) => {
       const session = watchers.get(projectId)
+      const savedGlobalSelection = currentWirelessSelection(
+        readWirelessSelectionEvents(projectId),
+        '*',
+      )
       const manualStudentId = pendingManualTargets.get(projectId)
         ?? session?.sequenceState.manualStudentId
+        ?? (savedGlobalSelection?.mode === 'selection' ? savedGlobalSelection.studentId : null)
         ?? null
       const qrStudentId = session?.sequenceState.manualStudentId === null
         ? session.sequenceState.activeStudentId
@@ -794,11 +1692,18 @@ export function registerWatcherHandlers() {
           eq(groupsTable.id, groupId), eq(groupsTable.projectId, projectId),
         )).get()
         if (!group) throw new Error('Group does not belong to this project')
+        recordWirelessSelection(projectId, '*', null)
         pendingGroupTargets.set(projectId, groupId)
         pendingManualTargets.delete(projectId)
         const session = watchers.get(projectId)
-        if (session) clearManualStudent(session.sequenceState)
+        if (session) {
+          clearManualStudent(session.sequenceState)
+          for (const state of session.cameraSequenceStates.values()) {
+            clearManualStudent(state)
+          }
+        }
       } else {
+        recordWirelessSelection(projectId, '*', null)
         pendingGroupTargets.delete(projectId)
       }
       getMainWindow()?.webContents.send('watcher:activeStudentChanged', {
@@ -871,6 +1776,7 @@ export async function stopProjectWatcher(
   projectId: number,
   options: { drain?: boolean; clearTarget?: boolean } = {},
 ): Promise<void> {
+  await stopWirelessSpoolForProject(projectId)
   const { drain = true, clearTarget = true } = options
   const session = watchers.get(projectId)
   if (!session) {
@@ -888,7 +1794,16 @@ export async function stopProjectWatcher(
   if (session.flushTimer) clearTimeout(session.flushTimer)
   session.flushTimer = null
   if (session.watcher) await session.watcher.close()
+  for (const cameraId of [...session.wirelessPendingFiles.keys()]) {
+    const timer = session.wirelessFlushTimers.get(cameraId)
+    if (timer) clearTimeout(timer)
+    await flushWirelessCameraBatch(projectId, session, cameraId)
+  }
+  for (const timer of session.wirelessFlushTimers.values()) clearTimeout(timer)
+  session.wirelessFlushTimers.clear()
   await Promise.allSettled([...session.pendingEnqueues])
+  if (session.flushTimer) clearTimeout(session.flushTimer)
+  session.flushTimer = null
   await scheduleOrderedCaptureDrain(projectId, session)
   const pending = sortCaptureFiles(session.pendingFiles.splice(0))
 
@@ -946,10 +1861,15 @@ async function enqueueCapture(
       throw new Error('Capture session stopped before the file became available')
     }
     const db = getDb()
-    if (
-      hasProcessedCaptureSource(db, filePath)
-      || hasProcessedQrMarkerSource(db, filePath)
-    ) {
+    if (hasProcessedCaptureSource(db, filePath)) return 'duplicate'
+    const sourceCameraId = options.cameraId ?? wirelessCameraIdFromPath(filePath)
+    if (hasProcessedQrMarkerSource(db, filePath)) {
+      if (sourceCameraId) {
+        db.update(qrMarkersTable)
+          .set({ cameraId: sourceCameraId, receivedAt: new Date().toISOString() })
+          .where(eq(qrMarkersTable.sourcePath, filePath))
+          .run()
+      }
       return 'duplicate'
     }
     const sourceBuffer = getCaptureFileRole(filePath) === 'JPEG'
@@ -961,10 +1881,21 @@ async function enqueueCapture(
       sourceBuffer ? `bytes=${sourceBuffer.length} decoder-input=buffer` : 'decoder-input=managed-source',
     )
     if (!registerCapturePath(session.seenPaths, filePath)) return 'duplicate'
+    const cameraId = sourceCameraId
+    const sequenceState = sequenceStateForCamera(session, cameraId)
+    const captureTime = await wirelessCaptureTimestamp(
+      filePath,
+      fileStat,
+      cameraId,
+    )
     const capture: CaptureFile = {
       filePath,
       fileName: basename(filePath),
-      capturedAtMs: captureTimestamp(fileStat),
+      capturedAtMs: captureTime.capturedAtMs,
+      wirelessExifCapturedAtMs: cameraId ? captureTime.exifCapturedAtMs : undefined,
+      wirelessReceivedAtMs: cameraId
+        ? options.wirelessReceivedAtMs ?? Date.now()
+        : undefined,
       sourceBuffer,
       diagnosticId,
       // Capture the effective target at arrival time. Processing can be
@@ -973,13 +1904,14 @@ async function enqueueCapture(
       // that delay.
       selectedStudentId: options.selectedStudentId !== undefined
         ? options.selectedStudentId
-        : session.sequenceState.manualStudentId ?? session.sequenceState.activeStudentId,
-      assignmentSource: options.assignmentSource ?? snapshotCaptureTarget(session.sequenceState).source,
-      arrivalOrder: options.arrivalOrder ?? session.nextArrivalOrder++,
+        : sequenceState.manualStudentId ?? sequenceState.activeStudentId,
+      assignmentSource: options.assignmentSource ?? snapshotCaptureTarget(sequenceState).source,
+      arrivalOrder: options.arrivalOrder ?? (cameraId ? undefined : session.nextArrivalOrder++),
       selectedGroupId: options.selectedGroupId !== undefined
         ? options.selectedGroupId
         : pendingGroupTargets.get(projectId) ?? null,
       strictStudentOwnership: options.strictStudentOwnership,
+      cameraId,
     }
     if (options.arrivalOrder !== undefined) {
       session.orderedCaptures.ready(options.arrivalOrder, capture)
@@ -1001,7 +1933,7 @@ async function enqueueCapture(
         finishImagePipelineTrace(capture.diagnosticId)
       }
     }
-    scheduleFlush(projectId)
+    if (!options.deferFlush) scheduleFlush(projectId)
     return 'imported'
   } catch (error) {
     console.error(`[Watcher] Could not inspect ${filePath}`, error)
@@ -1293,6 +2225,7 @@ async function handleNewPhoto(
   capture: CaptureFile,
   session: WatchSession,
 ): Promise<CaptureProcessingStatus> {
+  const sequenceState = sequenceStateForCapture(session, capture)
   if (desktopRetiring) throw new Error('Cloud sync is disabled because this desktop was retired')
   const db = getDb()
   const project = db
@@ -1307,6 +2240,15 @@ async function handleNewPhoto(
     || hasProcessedCaptureSource(db, capture.filePath)
     || hasProcessedQrMarkerSource(db, capture.filePath)
   ) return 'duplicate'
+
+  const capturedStudentId = capture.selectedStudentId ?? null
+  const assignmentSource = capture.assignmentSource
+    ?? (sequenceState.manualStudentId !== null
+      ? 'manual'
+      : capturedStudentId !== null ? 'qr' : 'none')
+  if (capture.cameraId && capture.selectedGroupId == null) {
+    return handleWirelessCapture(projectId, capture, session, db)
+  }
 
   // Group targets deliberately bypass student matching/QR sequencing. Both
   // JPEG and RAW files use the same repository pairing key and remain local
@@ -1349,14 +2291,9 @@ async function handleNewPhoto(
   }
 
   const win = getMainWindow()
-  const capturedStudentId = capture.selectedStudentId ?? null
   // Older queued records did not carry a source. Treat a target that was
   // manual at processing time as manual for compatibility; new records always
   // use the immutable source captured with the filesystem event.
-  const assignmentSource = capture.assignmentSource
-    ?? (session.sequenceState.manualStudentId !== null
-      ? 'manual'
-      : capturedStudentId !== null ? 'qr' : 'none')
   const manualStudentId = assignmentSource === 'manual' ? capturedStudentId : null
   const knownStudents = db.select().from(studentsTable).where(eq(studentsTable.projectId, projectId)).all()
   // Preserve the proven v1.0.66 fast path: an explicit roster selection is
@@ -1372,7 +2309,7 @@ async function handleNewPhoto(
   if (assignmentSource === 'qr') {
     qrResult = await readQrFromImage(capture.filePath, capture.sourceBuffer)
     if (qrResult) {
-      if (session.sequenceState.manualStudentId !== null) {
+      if (sequenceState.manualStudentId !== null) {
         recordUnmatched(
           db,
           win,
@@ -1391,7 +2328,7 @@ async function handleNewPhoto(
     knownStudents.map((student) => student.generatedStudentId),
   )
   const queuedPortraitTarget = resolveQueuedPortraitTarget(
-    session.sequenceState,
+    sequenceState,
     capturedStudentId,
     assignmentSource,
   )
@@ -1570,6 +2507,7 @@ async function persistQrMarker(
   projectId: number,
   student: typeof studentsTable.$inferSelect,
   capture: CaptureFile,
+  cameraId?: string,
 ): Promise<typeof qrMarkersTable.$inferSelect> {
   const project = db.select().from(projectsTable).where(eq(projectsTable.id, projectId)).get()
   const classRow = db.select().from(classesTable).where(eq(classesTable.id, student.classId)).get()
@@ -1591,6 +2529,8 @@ async function persistQrMarker(
     fileName: capture.fileName,
     sourcePath: capture.filePath,
     capturedAt: new Date(capture.capturedAtMs).toISOString(),
+    cameraId,
+    receivedAt: new Date().toISOString(),
   })
   return result.marker
 }
@@ -1601,6 +2541,7 @@ async function handleNewRaw(
   session: WatchSession,
   db: ReturnType<typeof getDb>,
 ): Promise<CaptureProcessingStatus> {
+  const sequenceState = sequenceStateForCapture(session, capture)
   const project = db.select().from(projectsTable).where(eq(projectsTable.id, projectId)).get()
   if (!project) throw new Error(`Project ${projectId} not found`)
 
@@ -1612,7 +2553,7 @@ async function handleNewRaw(
   const filenameStudent = findStudentByFilename(db, projectId, capture.fileName)
   const capturedStudentId = capture.selectedStudentId ?? null
   const assignmentSource = capture.assignmentSource
-    ?? (session.sequenceState.manualStudentId !== null
+    ?? (sequenceState.manualStudentId !== null
       ? 'manual'
       : capturedStudentId !== null ? 'qr' : 'none')
   const manualStudentId = assignmentSource === 'manual' ? capturedStudentId : null
@@ -1783,8 +2724,15 @@ function recordUnmatched(
   projectId: number,
   capture: CaptureFile,
   reason: string,
-): void {
+  wireless?: {
+    cameraId: string
+    capturedAtMs: number | null
+    receivedAtMs: number
+    initialState: 'pending' | 'uncertain'
+  },
+): typeof photosTable.$inferSelect {
   markImagePipeline(capture.diagnosticId, 'database write started', `file=${capture.fileName}`)
+  const createdAt = new Date().toISOString()
   const photo = db.insert(photosTable)
     .values({
       projectId,
@@ -1793,10 +2741,36 @@ function recordUnmatched(
       fileName: capture.fileName,
       capturedAt: new Date(capture.capturedAtMs).toISOString(),
       isMatched: false,
+      createdAt,
     })
     .returning()
     .get()
   mirrorPhotoAsCapture(db, photo, capture.filePath)
+  if (wireless) {
+    db.insert(wirelessAssignmentQueueTable).values({
+      projectId,
+      cameraId: wireless.cameraId,
+      photoId: photo.id,
+      sourcePath: capture.filePath,
+      fileName: capture.fileName,
+      capturedAtMs: wireless.capturedAtMs,
+      receivedAtMs: wireless.receivedAtMs,
+      state: wireless.initialState,
+      reason,
+      assignedStudentId: null,
+      createdAt,
+      updatedAt: createdAt,
+    }).run()
+    insertWirelessAssignmentEvent(db, {
+      projectId,
+      cameraId: wireless.cameraId,
+      photoId: photo.id,
+      fileName: capture.fileName,
+      eventType: wireless.initialState === 'pending' ? 'hold' : 'uncertain',
+      details: reason,
+      eventAt: createdAt,
+    })
+  }
   markImagePipeline(capture.diagnosticId, 'database write complete', `photo=${photo.id}`)
 
   win?.webContents.send('photo:unmatched', {
@@ -1807,4 +2781,8 @@ function recordUnmatched(
     reason,
   })
   markImagePipeline(capture.diagnosticId, 'IPC event sent', 'unmatched local capture')
+  if (wireless?.initialState === 'pending') {
+    scheduleWirelessAssignmentResolution(projectId, wireless.cameraId)
+  }
+  return photo
 }

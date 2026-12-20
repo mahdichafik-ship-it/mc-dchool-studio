@@ -4,7 +4,20 @@ import { basename, dirname, extname, join } from 'path'
 import { randomUUID } from 'crypto'
 import { and, eq, count, or, isNull, ne, inArray, asc } from 'drizzle-orm'
 import { getDb, getPhotosDir } from '../db'
-import { capturesTable, groupMembersTable, groupsTable, imageFilesTable, photosTable, projectsTable, qrMarkersTable, studentsTable, groupCapturesTable, groupCaptureFilesTable } from '../db/schema'
+import {
+  capturesTable,
+  groupMembersTable,
+  groupsTable,
+  imageFilesTable,
+  photosTable,
+  projectsTable,
+  qrMarkersTable,
+  studentsTable,
+  groupCapturesTable,
+  groupCaptureFilesTable,
+  wirelessAssignmentEventsTable,
+  wirelessAssignmentQueueTable,
+} from '../db/schema'
 import {
   generateLivePreview,
   getCachedLivePreview,
@@ -699,6 +712,31 @@ export function registerPhotoHandlers() {
               .set({ studentId, classId: student.classId, assignmentLocked: true, updatedAt: now() })
               .where(eq(capturesTable.id, capture.id)).run()
           }
+          const wirelessAssignment = tx.select().from(wirelessAssignmentQueueTable)
+            .where(eq(wirelessAssignmentQueueTable.photoId, photoId)).get()
+          if (wirelessAssignment) {
+            const assignedAt = now()
+            tx.update(wirelessAssignmentQueueTable)
+              .set({
+                state: 'manual',
+                assignedStudentId: studentId,
+                reason: 'Assigned manually by the photographer.',
+                updatedAt: assignedAt,
+              })
+              .where(eq(wirelessAssignmentQueueTable.id, wirelessAssignment.id))
+              .run()
+            tx.insert(wirelessAssignmentEventsTable).values({
+              projectId: photo.projectId,
+              cameraId: wirelessAssignment.cameraId,
+              photoId,
+              fileName: wirelessAssignment.fileName,
+              eventType: 'manual_assignment',
+              fromStudentId: photo.studentId,
+              toStudentId: studentId,
+              details: 'Manual assignment from the Desktop review interface.',
+              eventAt: assignedAt,
+            }).run()
+          }
         })
       } catch (error) {
         for (const filePath of copied) {
@@ -1142,10 +1180,27 @@ export function registerPhotoHandlers() {
       .all()
       .filter((r) => !r.isMatched)
 
+    const wirelessAssignments = db.select().from(wirelessAssignmentQueueTable)
+      .where(eq(wirelessAssignmentQueueTable.projectId, projectId))
+      .all()
+    const wirelessAssignmentByPhotoId = new Map(
+      wirelessAssignments.map((assignment) => [assignment.photoId, assignment]),
+    )
     const result: Photo[] = []
     for (const row of rows) {
       const thumb = await generateThumbnail(row.filePath)
-      result.push(rowToPhoto(row, thumb))
+      const photo = rowToPhoto(row, thumb)
+      const assignment = wirelessAssignmentByPhotoId.get(row.id)
+      result.push({
+        ...photo,
+        ...(assignment ? {
+          wirelessAssignment: {
+            cameraId: assignment.cameraId,
+            state: assignment.state,
+            reason: assignment.reason,
+          },
+        } : {}),
+      })
     }
     return result
   })

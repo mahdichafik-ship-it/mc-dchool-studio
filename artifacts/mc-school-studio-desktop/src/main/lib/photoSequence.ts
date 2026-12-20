@@ -27,6 +27,11 @@ export interface CaptureFile {
    * until after the photographer changes the active target.
    */
   assignmentSource?: CaptureAssignmentSource
+  /** Assigned by the Wireless Spool receiver for camera-isolated QR sequences. */
+  cameraId?: string
+  /** Exact EXIF DateTimeOriginal for Wireless Spool, or null when unavailable. */
+  wirelessExifCapturedAtMs?: number | null
+  wirelessReceivedAtMs?: number | null
   selectedGroupId?: number | null
   /**
    * Set only for explicit renderer drops. Ordinary watcher captures retain
@@ -113,6 +118,29 @@ export function createSequenceState(manualStudentId: number | null = null): Sequ
     activeStudentId: manualStudentId,
     manualStudentId,
   }
+}
+
+export function getCameraSequenceState(
+  states: Map<string, SequenceState>,
+  cameraId: string,
+  manualStudentId: number | null = null,
+): SequenceState {
+  if (!/^cam[1-4]$/i.test(cameraId)) {
+    throw new Error('Invalid Wireless Spool camera identifier')
+  }
+  let state = states.get(cameraId.toLocaleLowerCase())
+  if (!state) {
+    state = createSequenceState(manualStudentId)
+    states.set(cameraId.toLocaleLowerCase(), state)
+  }
+  return state
+}
+
+export function getWirelessSpoolCameraId(filePath: string): string | undefined {
+  const segments = filePath.split(/[\\/]/)
+  const spoolIndex = segments.findIndex((segment) => segment.toLocaleLowerCase() === 'wireless spool')
+  const cameraId = spoolIndex >= 0 ? segments[spoolIndex + 1] : undefined
+  return cameraId && /^cam[1-4]$/i.test(cameraId) ? cameraId.toLocaleLowerCase() : undefined
 }
 
 export function setManualStudent(state: SequenceState, studentId: number): void {

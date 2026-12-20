@@ -223,7 +223,59 @@ export const qrMarkersTable = sqliteTable('qr_markers', {
   fileName: text('file_name').notNull(),
   sourcePath: text('source_path').notNull().unique(),
   capturedAt: text('captured_at').notNull(),
+  cameraId: text('camera_id'),
+  receivedAt: text('received_at').notNull().default(new Date().toISOString()),
   createdAt: text('created_at').notNull().default(new Date().toISOString()),
+})
+
+export const wirelessAssignmentQueueTable = sqliteTable('wireless_assignment_queue', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id')
+    .notNull()
+    .references(() => projectsTable.id, { onDelete: 'cascade' }),
+  cameraId: text('camera_id').notNull(),
+  photoId: integer('photo_id')
+    .notNull()
+    .unique()
+    .references(() => photosTable.id, { onDelete: 'cascade' }),
+  sourcePath: text('source_path').notNull().unique(),
+  fileName: text('file_name').notNull(),
+  capturedAtMs: integer('captured_at_ms'),
+  receivedAtMs: integer('received_at_ms'),
+  state: text('state').$type<'pending' | 'uncertain' | 'assigned' | 'manual'>().notNull(),
+  reason: text('reason').notNull(),
+  assignedStudentId: integer('assigned_student_id').references(() => studentsTable.id, { onDelete: 'set null' }),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
+export const wirelessAssignmentEventsTable = sqliteTable('wireless_assignment_events', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id')
+    .notNull()
+    .references(() => projectsTable.id, { onDelete: 'cascade' }),
+  cameraId: text('camera_id').notNull(),
+  photoId: integer('photo_id').references(() => photosTable.id, { onDelete: 'set null' }),
+  fileName: text('file_name').notNull(),
+  eventType: text('event_type')
+    .$type<'hold' | 'late_qr_resolution' | 'manual_assignment' | 'uncertain' | 'qr_marker'>()
+    .notNull(),
+  fromStudentId: integer('from_student_id').references(() => studentsTable.id, { onDelete: 'set null' }),
+  toStudentId: integer('to_student_id').references(() => studentsTable.id, { onDelete: 'set null' }),
+  details: text('details'),
+  eventAt: text('event_at').notNull(),
+})
+
+export const wirelessStudentSelectionEventsTable = sqliteTable('wireless_student_selection_events', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectId: integer('project_id')
+    .notNull()
+    .references(() => projectsTable.id, { onDelete: 'cascade' }),
+  cameraId: text('camera_id').notNull(),
+  studentId: integer('student_id').references(() => studentsTable.id, { onDelete: 'set null' }),
+  mode: text('mode').$type<'selection' | 'qr'>().notNull(),
+  selectedAtMs: integer('selected_at_ms').notNull(),
+  createdAt: text('created_at').notNull(),
 })
 
 export const settingsTable = sqliteTable('settings', {

@@ -266,7 +266,45 @@ export function ensureCaptureTables(sqlite: SqliteSchemaDatabase): void {
       file_name TEXT NOT NULL,
       source_path TEXT NOT NULL UNIQUE,
       captured_at TEXT NOT NULL,
+      camera_id TEXT,
+      received_at TEXT NOT NULL DEFAULT (datetime('now')),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS wireless_assignment_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      camera_id TEXT NOT NULL,
+      photo_id INTEGER NOT NULL UNIQUE REFERENCES photos(id) ON DELETE CASCADE,
+      source_path TEXT NOT NULL UNIQUE,
+      file_name TEXT NOT NULL,
+      captured_at_ms INTEGER,
+      received_at_ms INTEGER,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'uncertain', 'assigned', 'manual')),
+      reason TEXT NOT NULL,
+      assigned_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS wireless_assignment_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      camera_id TEXT NOT NULL,
+      photo_id INTEGER REFERENCES photos(id) ON DELETE SET NULL,
+      file_name TEXT NOT NULL,
+      event_type TEXT NOT NULL CHECK (event_type IN ('hold', 'late_qr_resolution', 'manual_assignment', 'uncertain', 'qr_marker')),
+      from_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+      to_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+      details TEXT,
+      event_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS wireless_student_selection_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      camera_id TEXT NOT NULL,
+      student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+      mode TEXT NOT NULL CHECK (mode IN ('selection', 'qr')),
+      selected_at_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_captures_project ON captures(project_id);
@@ -277,6 +315,12 @@ export function ensureCaptureTables(sqlite: SqliteSchemaDatabase): void {
     CREATE INDEX IF NOT EXISTS idx_image_files_source ON image_files(source_path);
     CREATE INDEX IF NOT EXISTS idx_qr_markers_student ON qr_markers(student_id, captured_at);
     CREATE INDEX IF NOT EXISTS idx_qr_markers_project ON qr_markers(project_id);
+    CREATE INDEX IF NOT EXISTS idx_wireless_assignment_queue_project_state
+      ON wireless_assignment_queue(project_id, state, camera_id, captured_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_wireless_assignment_events_project_time
+      ON wireless_assignment_events(project_id, event_at);
+    CREATE INDEX IF NOT EXISTS idx_wireless_student_selection_project_camera_time
+      ON wireless_student_selection_events(project_id, camera_id, selected_at_ms);
     CREATE INDEX IF NOT EXISTS idx_groups_project ON groups(project_id);
     CREATE INDEX IF NOT EXISTS idx_groups_class ON groups(class_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_group_members_unique ON group_members(group_id, student_id);
@@ -298,6 +342,19 @@ export function ensureCaptureTables(sqlite: SqliteSchemaDatabase): void {
   ensureColumn(sqlite, 'captures', 'straighten_angle', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(sqlite, 'captures', 'rotation', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(sqlite, 'captures', 'reframe_pending', 'INTEGER NOT NULL DEFAULT 0')
+  ensureColumn(sqlite, 'wireless_assignment_queue', 'received_at_ms', 'INTEGER')
+  sqlite.exec(`
+    UPDATE wireless_assignment_queue
+    SET received_at_ms = CAST(strftime('%s', created_at) AS INTEGER) * 1000
+    WHERE received_at_ms IS NULL
+  `)
+  ensureColumn(sqlite, 'qr_markers', 'camera_id', 'TEXT')
+  ensureColumn(sqlite, 'qr_markers', 'received_at', 'TEXT')
+  sqlite.exec('UPDATE qr_markers SET received_at = created_at WHERE received_at IS NULL')
+  sqlite.exec(`
+    CREATE INDEX IF NOT EXISTS idx_qr_markers_camera_time
+    ON qr_markers(project_id, camera_id, captured_at)
+  `)
   ensureColumn(sqlite, 'group_capture_files', 'gallery_ready', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(sqlite, 'group_captures', 'rating', 'INTEGER NOT NULL DEFAULT 0')
   ensureColumn(sqlite, 'group_captures', 'review_sync_pending', 'INTEGER NOT NULL DEFAULT 0')

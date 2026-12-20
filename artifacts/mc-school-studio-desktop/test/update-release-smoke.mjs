@@ -300,13 +300,13 @@ try {
   record('gatekeeper-accepted', { version: sourceVersion })
 
   appProcess = spawn(appExecutable, [
-    `--remote-debugging-port=${debugPort}`,
     `--inspect=${mainDebugPort}`,
     `--user-data-dir=${userDataDir}`,
   ], {
     env: {
       ...process.env,
       CI: 'true',
+      MC_SCHOOL_STUDIO_SMOKE_DEBUG_PORT: String(debugPort),
       MC_SCHOOL_STUDIO_SMOKE_USER_DATA_DIR: userDataDir,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

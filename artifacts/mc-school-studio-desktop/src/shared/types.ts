@@ -189,6 +189,11 @@ export interface Photo {
   createdAt: string
   previewKey?: string
   previewUrl?: string
+  wirelessAssignment?: {
+    cameraId: string
+    state: 'pending' | 'uncertain' | 'assigned' | 'manual'
+    reason: string
+  }
 }
 
 export type ImagePipelineStage =
@@ -336,6 +341,23 @@ export interface ActiveCaptureTargetEvent {
   groupId?: number | null
   targetType?: 'student' | 'group' | 'none'
   source: 'manual' | 'qr' | 'none'
+}
+
+export interface WirelessStudentSelectionEvent {
+  id: number
+  projectId: number
+  cameraId: string
+  studentId: number | null
+  mode: 'selection' | 'qr'
+  selectedAtMs: number
+}
+
+export interface WirelessSelectionChangedEvent {
+  projectId: number
+  cameraId: string
+  studentId: number | null
+  mode: 'selection' | 'qr'
+  selectedAtMs: number
 }
 
 export type DroppedCaptureFileStatus = 'imported' | 'duplicate' | 'unsupported' | 'error'

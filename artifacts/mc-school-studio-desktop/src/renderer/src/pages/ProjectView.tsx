@@ -3,7 +3,7 @@ import {
   ArrowLeft, Folder, Play, Square, Search, Image, User,
   ChevronRight, ArrowRight, Camera, AlertCircle, ExternalLink, Download,
   Upload, CloudUpload, CheckCircle, XCircle, Loader,
-  RefreshCw, Star, Check, Plus, Pencil, Trash2, QrCode, RotateCw, Maximize2, FolderSync
+  RefreshCw, Star, Check, Plus, Pencil, Trash2, QrCode, RotateCw, Maximize2, FolderSync, Clock3
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -25,6 +25,8 @@ import {
   useLiveUpload,
 } from '@/hooks/useApi'
 import { addToast } from '@/components/ui/toast'
+import { WirelessSpoolPanel } from '@/components/WirelessSpoolPanel'
+import { WirelessAssignmentReviewPanel } from '@/components/WirelessAssignmentReviewPanel'
 import {
   decodeResizedPreview,
   previewScheduler,
@@ -227,9 +229,29 @@ export function ProjectView({
   const [dropProgress, setDropProgress] = useState<DropProgressState | null>(null)
   const [draggedStudentId, setDraggedStudentId] = useState<number | null>(null)
   const [draggedGroupId, setDraggedGroupId] = useState<number | null>(null)
+  const [assignmentClockNow, setAssignmentClockNow] = useState(Date.now())
   const searchInputRef = useRef<HTMLInputElement>(null)
   const autoStartAttemptedRef = useRef<number | null>(null)
   const qrRepairInFlightRef = useRef(new Set<number>())
+  const pendingWirelessAssignments = useMemo(
+    () => unmatchedPhotos.filter((photo) => photo.wirelessAssignment?.state === 'pending'),
+    [unmatchedPhotos],
+  )
+  const uncertainWirelessCount = unmatchedPhotos.filter(
+    (photo) => photo.wirelessAssignment?.state === 'uncertain',
+  ).length
+  const oldestWirelessPendingAt = pendingWirelessAssignments.length > 0
+    ? Math.min(...pendingWirelessAssignments.map((photo) => Date.parse(photo.createdAt)))
+    : null
+  const oldestWirelessPendingAgeMs = oldestWirelessPendingAt === null
+    ? 0
+    : Math.max(0, assignmentClockNow - oldestWirelessPendingAt)
+
+  useEffect(() => {
+    if (pendingWirelessAssignments.length === 0) return
+    const timer = window.setInterval(() => setAssignmentClockNow(Date.now()), 1_000)
+    return () => window.clearInterval(timer)
+  }, [pendingWirelessAssignments.length])
 
   useEffect(() => {
     if (!project) return
@@ -1849,6 +1871,40 @@ export function ProjectView({
       <div className="shoot-body flex-1 flex overflow-hidden">
         {/* Left panel: classes + students */}
         <div className="shoot-roster-panel w-[340px] max-w-full flex-shrink-0 bg-white border-r border-slate-200 shadow-[4px_0_24px_rgba(0,0,0,0.02)] z-10 flex flex-col">
+          {(pendingWirelessAssignments.length > 0 || uncertainWirelessCount > 0) && (
+            <div className="shrink-0 border-b border-amber-200 bg-amber-50 px-3 py-2">
+              <button
+                type="button"
+                className="flex w-full items-center gap-2 text-left"
+                onClick={() => {
+                  const review = document.getElementById('wireless-assignment-review')
+                  if (!(review instanceof HTMLDetailsElement)) return
+                  review.open = true
+                  const actions = review.parentElement?.closest('details')
+                  if (actions instanceof HTMLDetailsElement) actions.open = true
+                  review.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+                }}
+              >
+                <Clock3 className="size-4 shrink-0 text-amber-800" />
+                <span className="min-w-0 flex-1 text-[10px] font-bold text-amber-950">
+                  {pendingWirelessAssignments.length} pending wireless photo{pendingWirelessAssignments.length === 1 ? '' : 's'}
+                  {oldestWirelessPendingAt !== null && (
+                    <span className="ml-1 font-medium">
+                      · oldest {Math.floor(oldestWirelessPendingAgeMs / 60_000)}m {Math.floor(oldestWirelessPendingAgeMs / 1_000) % 60}s
+                    </span>
+                  )}
+                  {uncertainWirelessCount > 0 && (
+                    <span className="ml-1 font-semibold text-red-800">
+                      · {uncertainWirelessCount} need review
+                    </span>
+                  )}
+                </span>
+                <span className="shrink-0 text-[9px] font-extrabold uppercase tracking-wide text-amber-800">
+                  Review
+                </span>
+              </button>
+            </div>
+          )}
           <details open className="shrink-0 border-b border-slate-200 bg-slate-50/80">
             <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-[10px] font-extrabold uppercase tracking-widest text-slate-600 hover:bg-slate-100">
               <span>Project actions</span>
@@ -1880,6 +1936,20 @@ export function ProjectView({
                   <Folder className="size-3.5 mr-1.5" /> Set Watch Folder
                 </Button>
               )}
+
+              <WirelessSpoolPanel
+                projectId={projectId}
+                hasWatchFolder={Boolean(project?.watchFolder)}
+                finished={Boolean(project?.finishedAt)}
+                watcherRunning={isRunning}
+                startWatcher={startWatcher}
+                students={allProjectStudents}
+              />
+              <WirelessAssignmentReviewPanel
+                photos={unmatchedPhotos}
+                onAssign={setReassignDialogPhoto}
+                nowMs={assignmentClockNow}
+              />
 
               <button
                 onClick={() => void handleConsolidateStudentFolders()}
@@ -2803,8 +2873,21 @@ function UnmatchedPhotosPanel({
                     </div>
                   )}
                   <div className="absolute top-2 left-2">
-                    <span className="bg-amber-500 text-white text-[9px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded shadow-sm">
-                      Unassigned
+                    <span className={cn(
+                      "text-white text-[9px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded shadow-sm",
+                      photo.wirelessAssignment?.state === 'pending'
+                        ? "bg-blue-600"
+                        : photo.wirelessAssignment?.state === 'uncertain'
+                          ? "bg-amber-600"
+                          : "bg-amber-500",
+                    )}>
+                      {photo.wirelessAssignment?.state === 'pending'
+                        ? photo.wirelessAssignment.reason.includes('marker was found')
+                          ? 'Pending — sequence settling'
+                          : 'Pending — waiting for QR'
+                        : photo.wirelessAssignment?.state === 'uncertain'
+                          ? 'Uncertain — needs review'
+                          : 'Unassigned'}
                     </span>
                   </div>
                 </div>

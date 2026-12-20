@@ -19,6 +19,7 @@ import type {
   CaptureCompletenessSummary,
   CaptureUpdatedEvent,
   ActiveCaptureTargetEvent,
+  WirelessSelectionChangedEvent,
   CaptureExportMode,
   CaptureExportLayout,
   CaptureExportResult,
@@ -63,6 +64,28 @@ interface UpdateState {
   version?: string
   percent?: number
   message?: string
+}
+
+interface WirelessSpoolStatus {
+  running: boolean
+  projectId: number | null
+  address: string | null
+  port: number
+  passivePortRange: string
+  startedAt: string | null
+  cameras: Array<{
+    id: string
+    label: string
+    username: string
+    connected: boolean
+    lastSeenAt: string | null
+    lastFileName: string | null
+    lastFileAt: string | null
+    receivedCount: number
+    errorCount: number
+  }>
+  credentials: Array<{ id: string; label: string; username: string; password: string }>
+  error: string | null
 }
 
 interface CloudProject {
@@ -173,6 +196,18 @@ interface ElectronAPI {
   invoke(channel: 'watcher:setActiveStudent', args: { projectId: number; studentId: number | null }): Promise<number | null>
   invoke(channel: 'watcher:getActiveTarget', args: { projectId: number }): Promise<{ studentId: number | null; groupId: number | null; targetType: 'student' | 'group' | 'none'; source: 'manual' | 'qr' | 'none' }>
   invoke(channel: 'watcher:setActiveGroup', args: { projectId: number; groupId: number | null }): Promise<number | null>
+  invoke(channel: 'watcher:setWirelessStudent', args: { projectId: number; cameraId: string; studentId: number | null }): Promise<{ cameraId: string; studentId: number | null; mode: 'selection' | 'qr'; selectedAtMs: number }>
+  invoke(channel: 'watcher:getWirelessSelections', args: { projectId: number; cameraIds: string[] }): Promise<Record<string, { studentId: number | null; mode: 'selection' | 'qr'; selectedAtMs: number | null }>>
+  invoke(channel: 'watcher:getWirelessAssignmentGrace', args: { projectId: number }): Promise<number>
+  invoke(channel: 'watcher:setWirelessAssignmentGrace', args: { projectId: number; graceMs: number }): Promise<number>
+  invoke(channel: 'wirelessSpool:listAddresses'): Promise<Array<{ name: string; address: string }>>
+  invoke(channel: 'wirelessSpool:getStatus'): Promise<WirelessSpoolStatus>
+  invoke(channel: 'wirelessSpool:start', args: {
+    projectId: number
+    address: string
+    cameras: Array<{ label: string }>
+  }): Promise<WirelessSpoolStatus>
+  invoke(channel: 'wirelessSpool:stop'): Promise<WirelessSpoolStatus>
   ingestDroppedFiles(
     projectId: number,
     studentId: number,
@@ -259,9 +294,11 @@ interface ElectronAPI {
   on(channel: 'capture:updated', listener: (event: CaptureUpdatedEvent) => void): () => void
   on(channel: 'groupCapture:updated', listener: (event: { projectId: number; groupId: number }) => void): () => void
   on(channel: 'watcher:activeStudentChanged', listener: (event: ActiveCaptureTargetEvent) => void): () => void
+  on(channel: 'wirelessSelection:changed', listener: (event: WirelessSelectionChangedEvent) => void): () => void
   on(channel: 'watcher:dropProgress', listener: (event: DroppedCaptureProgressEvent) => void): () => void
   on(channel: 'capture:fileUploadStatusChanged', listener: (event: CaptureFileUploadStatusChangedEvent) => void): () => void
   on(channel: 'project:syncProgress', listener: (event: ProjectSyncProgressEvent) => void): () => void
+  on(channel: 'wirelessSpool:status', listener: (status: WirelessSpoolStatus) => void): () => void
 }
 
 declare global {

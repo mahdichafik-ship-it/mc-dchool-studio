@@ -4,6 +4,8 @@ import {
   advanceSequence,
   clearManualStudent,
   createSequenceState,
+  getCameraSequenceState,
+  getWirelessSpoolCameraId,
   OrderedCaptureQueue,
   registerCapturePath,
   snapshotCaptureTarget,
@@ -73,6 +75,38 @@ test('assigns multiple portraits to the active student until the next marker', (
     kind: 'matched',
     studentId: 20,
   })
+})
+
+test('keeps QR sequence identity separate for every Wireless Spool camera', () => {
+  const states = new Map()
+  const z9 = getCameraSequenceState(states, 'cam1')
+  const z6 = getCameraSequenceState(states, 'cam2')
+  advanceSequence(z9, { kind: 'marker', studentId: 101, reference: 'Z9-101' })
+  advanceSequence(z6, { kind: 'marker', studentId: 202, reference: 'Z6-202' })
+
+  assert.deepEqual(advanceSequence(z9, { kind: 'portrait' }), {
+    kind: 'matched',
+    studentId: 101,
+  })
+  assert.deepEqual(advanceSequence(z6, { kind: 'portrait' }), {
+    kind: 'matched',
+    studentId: 202,
+  })
+  assert.equal(getCameraSequenceState(states, 'CAM1'), z9)
+  assert.throws(() => getCameraSequenceState(states, 'cam5'), /Invalid Wireless Spool/)
+})
+
+test('extracts only known camera folders from Wireless Spool paths', () => {
+  assert.equal(
+    getWirelessSpoolCameraId('/capture/JPEG/Wireless Spool/cam1/DSC_0001.JPG'),
+    'cam1',
+  )
+  assert.equal(
+    getWirelessSpoolCameraId('C:\\capture\\JPEG\\Wireless Spool\\cam3\\DSC_0002.JPG'),
+    'cam3',
+  )
+  assert.equal(getWirelessSpoolCameraId('/capture/JPEG/Wireless Spool/cam9/photo.jpg'), undefined)
+  assert.equal(getWirelessSpoolCameraId('/capture/JPEG/photo.jpg'), undefined)
 })
 
 test('clears the active student after an unknown marker', () => {
@@ -281,6 +315,31 @@ test('sorts a capture burst by capture time with deterministic filename ties', (
     'portrait-2.jpg',
     'portrait-10.jpg',
   ])
+})
+
+test('a Wireless Spool portrait delivered before its older QR frame sorts after the marker', () => {
+  const marker = {
+    filePath: '/JPEG/Wireless Spool/cam1/DSC_0041.JPG',
+    fileName: 'DSC_0041.JPG',
+    capturedAtMs: 10_000,
+  }
+  const portrait = {
+    filePath: '/JPEG/Wireless Spool/cam1/DSC_0042.JPG',
+    fileName: 'DSC_0042.JPG',
+    capturedAtMs: 11_000,
+  }
+  const ordered = sortCaptureFiles([portrait, marker])
+  assert.deepEqual(ordered.map((capture) => capture.fileName), ['DSC_0041.JPG', 'DSC_0042.JPG'])
+
+  const camera = createSequenceState()
+  assert.deepEqual(
+    advanceSequence(camera, { kind: 'marker', studentId: 88, reference: 'STUDENT-88' }),
+    { kind: 'marker', studentId: 88 },
+  )
+  assert.deepEqual(advanceSequence(camera, { kind: 'portrait' }), {
+    kind: 'matched',
+    studentId: 88,
+  })
 })
 
 test('processes a JPEG before its RAW mate even when the RAW event arrives first', () => {

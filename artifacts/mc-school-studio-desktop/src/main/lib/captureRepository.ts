@@ -230,6 +230,8 @@ export interface QrMarkerInput {
   fileName: string
   sourcePath: string
   capturedAt: string
+  cameraId?: string
+  receivedAt?: string
 }
 
 export function hasProcessedQrMarkerSource(db: DesktopDb, sourcePath: string): boolean {
@@ -256,6 +258,7 @@ export function recordQrMarker(
   const marker = db.insert(qrMarkersTable).values({
     ...input,
     createdAt: input.capturedAt,
+    receivedAt: input.receivedAt ?? new Date().toISOString(),
   }).returning().get()
   return { kind: 'created', marker }
 }

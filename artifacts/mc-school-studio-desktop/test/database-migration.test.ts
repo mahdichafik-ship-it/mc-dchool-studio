@@ -255,6 +255,43 @@ test('capture migration is repeatable and keeps legacy rows as the compatibility
       file_url TEXT,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE qr_markers (
+      id INTEGER PRIMARY KEY,
+      project_id INTEGER NOT NULL,
+      student_id INTEGER NOT NULL,
+      file_path TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      source_path TEXT NOT NULL UNIQUE,
+      captured_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO qr_markers (
+      id, project_id, student_id, file_path, file_name, source_path, captured_at, created_at
+    ) VALUES (
+      77, 1, 5, '/old/marker.jpg', 'marker.jpg', '/old/source/marker.jpg',
+      '2025-01-01T10:00:00.000Z', '2025-01-01T10:00:01.000Z'
+    );
+    CREATE TABLE wireless_assignment_queue (
+      id INTEGER PRIMARY KEY,
+      project_id INTEGER NOT NULL,
+      camera_id TEXT NOT NULL,
+      photo_id INTEGER NOT NULL,
+      source_path TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      captured_at_ms INTEGER,
+      state TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      assigned_student_id INTEGER,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO wireless_assignment_queue (
+      id, project_id, camera_id, photo_id, source_path, file_name, captured_at_ms,
+      state, reason, created_at, updated_at
+    ) VALUES (
+      200, 1, 'cam1', 100, '/old/capture.jpg', 'capture.jpg', 1735725600000,
+      'pending', 'Waiting for the prior build.', '2025-01-01T10:00:01.000Z', '2025-01-01T10:00:01.000Z'
+    );
   `])
   const sqlite = {
     pragma(source: string) {
@@ -278,6 +315,9 @@ test('capture migration is repeatable and keeps legacy rows as the compatibility
     assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS group_members/)
     assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS group_captures/)
     assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS group_capture_files/)
+    assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS wireless_assignment_queue/)
+    assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS wireless_assignment_events/)
+    assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS wireless_student_selection_events/)
     assert.match(migrationSql, /source_path TEXT NOT NULL UNIQUE/)
     assert.match(migrationSql, /INSERT OR IGNORE INTO captures/)
     assert.match(migrationSql, /FROM photos p/)
@@ -288,6 +328,91 @@ test('capture migration is repeatable and keeps legacy rows as the compatibility
     assert.equal(statements.filter((statement) => statement.includes('ADD COLUMN gallery_ready')).length, 1)
     assert.equal(statements.filter((statement) => statement.includes('group_captures ADD COLUMN rating')).length, 1)
     assert.equal(statements.filter((statement) => statement.includes('group_captures ADD COLUMN review_sync_pending')).length, 1)
+    const markerColumns = JSON.parse(execFileSync('sqlite3', [
+      '-json', dbPath, 'PRAGMA table_info(qr_markers)',
+    ], { encoding: 'utf8' })) as Array<{ name: string }>
+    assert(markerColumns.some((column) => column.name === 'camera_id'))
+    assert(markerColumns.some((column) => column.name === 'received_at'))
+    const migratedMarker = JSON.parse(execFileSync('sqlite3', [
+      '-json', dbPath, 'SELECT camera_id, received_at FROM qr_markers WHERE id = 77',
+    ], { encoding: 'utf8' })) as Array<{ camera_id: string | null; received_at: string }>
+    assert.deepEqual(migratedMarker, [{
+      camera_id: null,
+      received_at: '2025-01-01T10:00:01.000Z',
+    }])
+    const queueColumns = JSON.parse(execFileSync('sqlite3', [
+      '-json', dbPath, 'PRAGMA table_info(wireless_assignment_queue)',
+    ], { encoding: 'utf8' })) as Array<{ name: string }>
+    assert(queueColumns.some((column) => column.name === 'received_at_ms'))
+    const migratedQueue = JSON.parse(execFileSync('sqlite3', [
+      '-json', dbPath, 'SELECT received_at_ms FROM wireless_assignment_queue WHERE id = 200',
+    ], { encoding: 'utf8' })) as Array<{ received_at_ms: number }>
+    assert.deepEqual(migratedQueue, [{ received_at_ms: 1735725601000 }])
+
+    execFileSync('sqlite3', [dbPath, `
+      INSERT INTO projects (id, school_name) VALUES (1, 'Wireless test');
+      INSERT INTO photos (
+        id, project_id, student_id, captured_at, created_at, file_name, file_path, is_matched
+      ) VALUES (
+        101, 1, NULL, '2026-12-19T10:00:00.000Z', '2026-12-19T10:00:01.000Z',
+        'DSC_0101.JPG', '/test/JPEG/Wireless Spool/cam1/DSC_0101.JPG', 0
+      );
+      INSERT INTO wireless_assignment_queue (
+        id, project_id, camera_id, photo_id, source_path, file_name, captured_at_ms,
+        received_at_ms, state, reason, assigned_student_id, created_at, updated_at
+      ) VALUES (
+        201, 1, 'cam1', 101, '/test/JPEG/Wireless Spool/cam1/DSC_0101.JPG',
+        'DSC_0101.JPG', 1797674400000, 1797674401000, 'pending', 'Waiting for a same-camera QR marker.',
+        NULL, '2026-12-19T10:00:01.000Z', '2026-12-19T10:00:01.000Z'
+      );
+      INSERT INTO wireless_assignment_events (
+        project_id, camera_id, photo_id, file_name, event_type, details, event_at
+      ) VALUES (
+        1, 'cam1', 101, 'DSC_0101.JPG', 'hold', 'Waiting for QR', '2026-12-19T10:00:01.000Z'
+      );
+      INSERT INTO wireless_student_selection_events (
+        project_id, camera_id, student_id, mode, selected_at_ms, created_at
+      ) VALUES (
+        1, '*', 5, 'selection', 1797674400000, '2026-12-19T10:00:00.000Z'
+      );
+    `])
+
+    // A second sqlite3 process models reopening the local database after app restart.
+    const restored = JSON.parse(execFileSync('sqlite3', [
+      '-json',
+      dbPath,
+      `SELECT q.state, q.camera_id, q.file_name, e.event_type
+       FROM wireless_assignment_queue q
+       JOIN wireless_assignment_events e ON e.photo_id = q.photo_id
+       WHERE q.photo_id = 101`,
+    ], { encoding: 'utf8' })) as Array<{
+      state: string
+      camera_id: string
+      file_name: string
+      event_type: string
+    }>
+    assert.deepEqual(restored, [{
+      state: 'pending',
+      camera_id: 'cam1',
+      file_name: 'DSC_0101.JPG',
+      event_type: 'hold',
+    }])
+    const restoredSelection = JSON.parse(execFileSync('sqlite3', [
+      '-json',
+      dbPath,
+      'SELECT camera_id, student_id, mode, selected_at_ms FROM wireless_student_selection_events WHERE project_id = 1',
+    ], { encoding: 'utf8' })) as Array<{
+      camera_id: string
+      student_id: number
+      mode: string
+      selected_at_ms: number
+    }>
+    assert.deepEqual(restoredSelection, [{
+      camera_id: '*',
+      student_id: 5,
+      mode: 'selection',
+      selected_at_ms: 1797674400000,
+    }])
   } finally {
     unlinkSync(dbPath)
   }

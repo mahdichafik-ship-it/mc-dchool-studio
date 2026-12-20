@@ -10,6 +10,7 @@ import { registerPixiesetExportHandlers } from './ipc/pixiesetExport'
 import { registerProjectSyncHandlers } from './ipc/projectSync'
 import { fetchCurrentSession, registerAuthHandlers } from './ipc/auth'
 import { registerCloudHandlers } from './ipc/cloud'
+import { registerWirelessSpoolHandlers, stopWirelessSpoolForShutdown } from './ipc/wirelessSpool'
 import { registerUpdateHandlers, scheduleUpdateCheck } from './ipc/updates'
 import { getDb } from './db'
 import { registerLocalPreviewProtocol, registerLocalPreviewScheme } from './lib/localPreviewProtocol'
@@ -18,7 +19,10 @@ import { createShutdownCoordinator } from './lib/shutdownCoordinator'
 
 const isDev = !app.isPackaged
 const handleBeforeQuit = createShutdownCoordinator({
-  drain: stopAllWatchersForShutdown,
+  drain: async () => {
+    await stopWirelessSpoolForShutdown()
+    await stopAllWatchersForShutdown()
+  },
   quit: () => app.quit(),
   onError: (error) => console.error('Failed to drain Watch Folder captures before shutdown:', error),
 })
@@ -116,6 +120,7 @@ app.whenReady().then(() => {
   registerProjectSyncHandlers()
   registerAuthHandlers()
   registerCloudHandlers()
+  registerWirelessSpoolHandlers()
 
   const mainWindow = createWindow()
   monitorRetirement(mainWindow)

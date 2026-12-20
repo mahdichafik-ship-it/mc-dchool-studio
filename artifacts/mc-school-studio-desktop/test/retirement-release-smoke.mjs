@@ -458,13 +458,22 @@ function spawnPackagedApp() {
 }
 
 async function dropFilesOnStudent(client, studentId, files) {
-  const point = await client.evaluate(`(() => {
+  // Roster hydration and auto-scroll can move rows after the first DOM match.
+  const point = await waitFor(`visible drop target for student ${studentId}`, () => client.evaluate(`(async () => {
     const row = document.querySelector('[data-student-row="${studentId}"]')
     if (!row) return null
+    row.scrollIntoView({ block: 'center', behavior: 'instant' })
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+    await frame()
+    const before = row.getBoundingClientRect()
+    await frame()
     const rect = row.getBoundingClientRect()
-    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
-  })()`)
-  assert(point, `student ${studentId} must be visible before dropping files`)
+    const x = rect.left + rect.width / 2
+    const y = rect.top + rect.height / 2
+    if (before.top !== rect.top || before.left !== rect.left ||
+        !row.contains(document.elementFromPoint(x, y))) return null
+    return { x, y }
+  })()`))
   const data = {
     items: [],
     files,
@@ -476,6 +485,15 @@ async function dropFilesOnStudent(client, studentId, files) {
     y: point.y,
     data,
   })
+  await client.send('Input.dispatchDragEvent', {
+    type: 'dragOver',
+    x: point.x,
+    y: point.y,
+    data,
+  })
+  await waitFor(`student ${studentId} accepting file drag`, () => client.evaluate(
+    `document.elementFromPoint(${point.x}, ${point.y})?.closest('[data-student-row="${studentId}"]')?.dataset.dropActive === 'true'`,
+  ))
   await client.send('Input.dispatchDragEvent', {
     type: 'drop',
     x: point.x,

@@ -29,6 +29,103 @@ export interface Project {
 export type ProjectType = 'school' | 'corporate'
 export type ProjectSyncStatus = 'active' | 'finished_local' | 'syncing' | 'sync_failed' | 'synced'
 
+export type BatchQrImportStatus =
+  | 'scanning'
+  | 'review'
+  | 'importing'
+  | 'complete'
+  | 'partial'
+  | 'interrupted'
+
+export type BatchQrImportItemStatus =
+  | 'ready'
+  | 'needs_review'
+  | 'qr_slate'
+  | 'duplicate'
+  | 'skipped'
+  | 'imported'
+  | 'failed'
+
+export type BatchQrImportTimeSource = 'exif' | 'filename' | 'missing'
+export type BatchQrImportQrStatus = 'verified' | 'unscoped' | 'unknown' | 'unreadable' | 'none'
+
+export interface BatchQrImportItem {
+  id: number
+  sequenceId: string | null
+  fileName: string
+  fileRole: 'JPEG' | 'RAW'
+  capturedAt: string | null
+  timeSource: BatchQrImportTimeSource
+  cameraLabel: string | null
+  status: BatchQrImportItemStatus
+  qrStatus: BatchQrImportQrStatus
+  reason: string | null
+  studentId: number | null
+  studentName: string | null
+  suggestedStudentId: number | null
+  suggestedStudentName: string | null
+  previewUrl: string | null
+  isQrSlate: boolean
+  manualOverride: boolean
+  sourceAvailable: boolean
+}
+
+export interface BatchQrImportSequence {
+  id: string
+  cameraLabel: string | null
+  studentId: number | null
+  studentName: string | null
+  suggestedStudentId: number | null
+  suggestedStudentName: string | null
+  items: BatchQrImportItem[]
+}
+
+export interface BatchQrImportBatch {
+  id: string
+  projectId: number
+  sourceLabel: string
+  status: BatchQrImportStatus
+  totalFiles: number
+  processedFiles: number
+  readyCount: number
+  needsReviewCount: number
+  duplicateCount: number
+  importedCount: number
+  createdAt: string
+  updatedAt: string
+  sequences: BatchQrImportSequence[]
+  items: BatchQrImportItem[]
+}
+
+export interface BatchQrImportBatchSummary {
+  id: string
+  projectId: number
+  sourceLabel: string
+  status: BatchQrImportStatus
+  totalFiles: number
+  processedFiles: number
+  needsReviewCount: number
+  importedCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface BatchQrImportProgressEvent {
+  batchId: string
+  phase: 'scanning' | 'staging' | 'importing'
+  processedFiles: number
+  totalFiles: number
+  currentFileName?: string
+}
+
+export interface BatchQrImportCommitResult {
+  imported: number
+  duplicates: number
+  skipped: number
+  needsReview: number
+  errors: number
+}
+
 export function normalizeProjectType(value: unknown): ProjectType {
   return value === 'corporate' ? 'corporate' : 'school'
 }

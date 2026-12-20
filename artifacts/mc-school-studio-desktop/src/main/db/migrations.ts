@@ -555,3 +555,74 @@ export function ensureCaptureTables(sqlite: SqliteSchemaDatabase): void {
     WHERE sync_status = 'synced' AND sync_total_files = 0
   `)
 }
+
+export function ensureBatchQrImportTables(sqlite: SqliteSchemaDatabase): void {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS batch_qr_import_batches (
+      id TEXT PRIMARY KEY,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      source_label TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'scanning',
+      total_files INTEGER NOT NULL DEFAULT 0,
+      processed_files INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS batch_qr_import_batches_project_updated
+      ON batch_qr_import_batches(project_id, updated_at);
+
+    CREATE TABLE IF NOT EXISTS batch_qr_import_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL REFERENCES batch_qr_import_batches(id) ON DELETE CASCADE,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      sequence_id TEXT,
+      file_order INTEGER NOT NULL,
+      source_path TEXT NOT NULL,
+      staged_path TEXT NOT NULL,
+      thumbnail_path TEXT,
+      archive_path TEXT,
+      file_name TEXT NOT NULL,
+      file_role TEXT NOT NULL,
+      captured_at TEXT,
+      time_source TEXT NOT NULL,
+      camera_label TEXT,
+      content_hash TEXT NOT NULL,
+      qr_status TEXT NOT NULL DEFAULT 'none',
+      qr_payload TEXT,
+      qr_project_name TEXT,
+      qr_class_name TEXT,
+      detected_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+      student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'needs_review',
+      reason TEXT,
+      is_qr_slate INTEGER NOT NULL DEFAULT 0,
+      manual_override INTEGER NOT NULL DEFAULT 0,
+      imported_photo_id INTEGER REFERENCES photos(id) ON DELETE SET NULL,
+      imported_capture_id INTEGER REFERENCES captures(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(batch_id, source_path)
+    );
+
+    CREATE INDEX IF NOT EXISTS batch_qr_import_items_batch_order
+      ON batch_qr_import_items(batch_id, file_order);
+    CREATE INDEX IF NOT EXISTS batch_qr_import_items_project_hash
+      ON batch_qr_import_items(project_id, content_hash);
+
+    CREATE TABLE IF NOT EXISTS batch_qr_import_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL REFERENCES batch_qr_import_batches(id) ON DELETE CASCADE,
+      item_id INTEGER REFERENCES batch_qr_import_items(id) ON DELETE SET NULL,
+      event_type TEXT NOT NULL,
+      source_file_name TEXT,
+      previous_student_id INTEGER,
+      new_student_id INTEGER,
+      details TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS batch_qr_import_events_batch_time
+      ON batch_qr_import_events(batch_id, created_at);
+  `)
+}

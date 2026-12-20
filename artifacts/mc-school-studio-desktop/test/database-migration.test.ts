@@ -1,6 +1,11 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { ensureCaptureTables, ensureLegacyColumns, ensureStudentIdentityConstraint } from '../src/main/db/migrations.ts'
+import {
+  ensureBatchQrImportTables,
+  ensureCaptureTables,
+  ensureLegacyColumns,
+  ensureStudentIdentityConstraint,
+} from '../src/main/db/migrations.ts'
 import { reconcileLegacyPhotosAsCaptures } from '../src/main/lib/captureRepository.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -413,6 +418,67 @@ test('capture migration is repeatable and keeps legacy rows as the compatibility
       mode: 'selection',
       selected_at_ms: 1797674400000,
     }])
+  } finally {
+    unlinkSync(dbPath)
+  }
+})
+
+test('batch QR import migration is additive and safely repeatable', () => {
+  const dbPath = join(tmpdir(), `mc-school-batch-qr-migration-${process.pid}.sqlite`)
+  execFileSync('sqlite3', [dbPath, `
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE projects (id INTEGER PRIMARY KEY, school_name TEXT NOT NULL);
+    CREATE TABLE students (id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), first_name TEXT);
+    CREATE TABLE photos (id INTEGER PRIMARY KEY, project_id INTEGER, file_path TEXT);
+    CREATE TABLE captures (id INTEGER PRIMARY KEY, project_id INTEGER);
+    INSERT INTO projects (id, school_name) VALUES (1, 'Existing school');
+    INSERT INTO students (id, project_id, first_name) VALUES (2, 1, 'Existing student');
+    INSERT INTO photos (id, project_id, file_path) VALUES (3, 1, '/existing/photo.jpg');
+    INSERT INTO captures (id, project_id) VALUES (4, 1);
+  `])
+  const sqlite = {
+    exec(source: string) {
+      execFileSync('sqlite3', [dbPath, source])
+    },
+  }
+
+  try {
+    ensureBatchQrImportTables(sqlite)
+    execFileSync('sqlite3', [dbPath, `
+      INSERT INTO batch_qr_import_batches
+        (id, project_id, source_label, status, total_files, processed_files)
+      VALUES ('batch-1', 1, 'Card A', 'review', 2, 2);
+      INSERT INTO batch_qr_import_items
+        (batch_id, project_id, file_order, source_path, staged_path, file_name, file_role,
+         time_source, content_hash, status, student_id)
+      VALUES ('batch-1', 1, 1, '/card/IMG_1.JPG', '/stage/IMG_1.JPG', 'IMG_1.JPG',
+              'JPEG', 'exif', 'hash-1', 'needs_review', 2);
+      INSERT INTO batch_qr_import_events
+        (batch_id, item_id, event_type, source_file_name, new_student_id)
+      VALUES ('batch-1', 1, 'manual_assignment', 'IMG_1.JPG', 2);
+    `])
+    ensureBatchQrImportTables(sqlite)
+
+    const imported = JSON.parse(execFileSync('sqlite3', ['-json', dbPath, `
+      SELECT
+        (SELECT COUNT(*) FROM projects WHERE id = 1 AND school_name = 'Existing school') AS projects,
+        (SELECT COUNT(*) FROM students WHERE id = 2 AND first_name = 'Existing student') AS students,
+        (SELECT COUNT(*) FROM photos WHERE id = 3 AND file_path = '/existing/photo.jpg') AS photos,
+        (SELECT COUNT(*) FROM captures WHERE id = 4) AS captures,
+        (SELECT COUNT(*) FROM batch_qr_import_batches) AS batches,
+        (SELECT COUNT(*) FROM batch_qr_import_items WHERE status = 'needs_review') AS pending_items,
+        (SELECT COUNT(*) FROM batch_qr_import_events WHERE event_type = 'manual_assignment') AS audit_events
+    `], { encoding: 'utf8' })) as Array<Record<string, number>>
+
+    assert.deepEqual(imported[0], {
+      projects: 1,
+      students: 1,
+      photos: 1,
+      captures: 1,
+      batches: 1,
+      pending_items: 1,
+      audit_events: 1,
+    })
   } finally {
     unlinkSync(dbPath)
   }

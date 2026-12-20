@@ -35,6 +35,10 @@ import type {
   DroppedCaptureBatchResult,
   DroppedGroupCaptureBatchResult,
   DroppedCaptureProgressEvent,
+  BatchQrImportBatch,
+  BatchQrImportBatchSummary,
+  BatchQrImportCommitResult,
+  BatchQrImportProgressEvent,
 } from '../shared/types'
 
 interface UploadConfig {
@@ -118,6 +122,10 @@ interface ElectronAPI {
   invoke(channel: 'projects:deleteLocalFiles', args: { projectId: number; confirmed: true }): Promise<void>
   invoke(channel: 'projects:get', args: { projectId: number }): Promise<Project | null>
   invoke(channel: 'projects:import', args: { filePath: string }): Promise<ImportResult>
+  invoke(channel: 'batchQrImport:list', args: { projectId: number }): Promise<BatchQrImportBatchSummary[]>
+  invoke(channel: 'batchQrImport:get', args: { projectId: number; batchId: string }): Promise<BatchQrImportBatch>
+  invoke(channel: 'batchQrImport:scan', args: { projectId: number }): Promise<{ batchId: string } | null>
+  invoke(channel: 'batchQrImport:commit', args: { projectId: number; batchId: string }): Promise<BatchQrImportCommitResult>
   invoke(channel: 'projects:setWatchFolder', args: { projectId: number; folderPath: string }): Promise<void>
   invoke(channel: 'projects:previewFolderMigration', args: { projectId: number }): Promise<import('@shared/types').FolderMigrationPreview>
   invoke(channel: 'projects:migrateFolderMigration', args: { projectId: number; confirmed: true }): Promise<import('@shared/types').FolderMigrationResult>
@@ -299,6 +307,7 @@ interface ElectronAPI {
   on(channel: 'capture:fileUploadStatusChanged', listener: (event: CaptureFileUploadStatusChangedEvent) => void): () => void
   on(channel: 'project:syncProgress', listener: (event: ProjectSyncProgressEvent) => void): () => void
   on(channel: 'wirelessSpool:status', listener: (status: WirelessSpoolStatus) => void): () => void
+  on(channel: 'batchQrImport:progress', listener: (event: BatchQrImportProgressEvent) => void): () => void
 }
 
 declare global {

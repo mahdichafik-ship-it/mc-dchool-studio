@@ -1181,6 +1181,7 @@ try {
     `[smoke] executable=${appExecutable}`,
     `[smoke] executable architectures=${executableArchitectures.join(',')}`,
     `[smoke] debug port=${debugPort}`,
+    `[smoke] debug endpoint probe=${JSON.stringify(debugProbe)}`,
     `[smoke] process pid=${appProcess.pid ?? 'none'} exit=${appProcess.exitCode ?? 'running'} signal=${appProcess.signalCode ?? 'none'}`,
     appProcessError ? `[smoke] spawn error=${appProcessError.stack ?? appProcessError}` : '',
     appOutput,

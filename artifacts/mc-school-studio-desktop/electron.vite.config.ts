@@ -5,7 +5,8 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin({ exclude: ['jimp', 'jsqr'] })],
+    // ftp-srv only exposes FileSystem via ESM. External CommonJS loading crashes before app readiness.
+    plugins: [externalizeDepsPlugin({ exclude: ['jimp', 'jsqr', '@electerm/ftp-srv'] })],
     build: {
       rollupOptions: {
         external: ['better-sqlite3'],

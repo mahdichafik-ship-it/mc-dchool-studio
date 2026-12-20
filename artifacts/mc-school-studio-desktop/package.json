@@ -7,7 +7,7 @@
   "main": "out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "build": "electron-vite build && node test/main-bundle-startup.cjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test:naming": "node --experimental-strip-types --test test/photo-file-naming.test.ts",
     "test:qr-marker": "node --experimental-strip-types --test test/qr-marker.test.ts",

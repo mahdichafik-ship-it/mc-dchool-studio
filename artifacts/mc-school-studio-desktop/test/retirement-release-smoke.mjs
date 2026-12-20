@@ -438,13 +438,10 @@ async function stopAppProcess(child) {
 }
 
 function spawnPackagedApp() {
-  const child = spawn(appExecutable, [
-    `--user-data-dir=${userDataDir}`,
-  ], {
+  const child = spawn(appExecutable, [`--remote-debugging-port=${debugPort}`], {
     env: {
       ...process.env,
       CI: 'true',
-      MC_SCHOOL_STUDIO_SMOKE_DEBUG_PORT: String(debugPort),
       MC_SCHOOL_STUDIO_SMOKE_API_URL: apiUrl,
       MC_SCHOOL_STUDIO_SMOKE_SKIP_BROWSER: '1',
       MC_SCHOOL_STUDIO_SMOKE_USER_DATA_DIR: userDataDir,
@@ -1169,24 +1166,12 @@ try {
     .replaceAll('%', '%25')
     .replaceAll('\r', '%0D')
     .replaceAll('\n', '%0A')
-  const debugProbe = await fetch(`http://127.0.0.1:${debugPort}/json/version`)
-    .then(async (response) => ({
-      status: response.status,
-      body: (await response.text()).slice(0, 2_000),
-    }))
-    .catch((probeError) => ({ error: String(probeError) }))
-  const startupTracePath = join(userDataDir, 'smoke-startup.jsonl')
-  const startupTrace = existsSync(startupTracePath)
-    ? readFileSync(startupTracePath, 'utf8').trim()
-    : 'not created; Electron may not have loaded the main entrypoint'
   console.error(`::error title=Packaged retirement smoke failed::${annotation}`)
   console.error([
     `[smoke] runner=${execFileSync('/usr/bin/uname', ['-a'], { encoding: 'utf8' }).trim()}`,
     `[smoke] executable=${appExecutable}`,
     `[smoke] executable architectures=${executableArchitectures.join(',')}`,
     `[smoke] debug port=${debugPort}`,
-    `[smoke] debug endpoint probe=${JSON.stringify(debugProbe)}`,
-    `[smoke] startup trace=${startupTrace}`,
     `[smoke] process pid=${appProcess.pid ?? 'none'} exit=${appProcess.exitCode ?? 'running'} signal=${appProcess.signalCode ?? 'none'}`,
     appProcessError ? `[smoke] spawn error=${appProcessError.stack ?? appProcessError}` : '',
     appOutput,

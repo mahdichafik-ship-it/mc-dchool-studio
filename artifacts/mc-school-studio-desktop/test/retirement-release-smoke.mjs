@@ -1175,6 +1175,10 @@ try {
       body: (await response.text()).slice(0, 2_000),
     }))
     .catch((probeError) => ({ error: String(probeError) }))
+  const startupTracePath = join(userDataDir, 'smoke-startup.jsonl')
+  const startupTrace = existsSync(startupTracePath)
+    ? readFileSync(startupTracePath, 'utf8').trim()
+    : 'not created; Electron may not have loaded the main entrypoint'
   console.error(`::error title=Packaged retirement smoke failed::${annotation}`)
   console.error([
     `[smoke] runner=${execFileSync('/usr/bin/uname', ['-a'], { encoding: 'utf8' }).trim()}`,
@@ -1182,6 +1186,7 @@ try {
     `[smoke] executable architectures=${executableArchitectures.join(',')}`,
     `[smoke] debug port=${debugPort}`,
     `[smoke] debug endpoint probe=${JSON.stringify(debugProbe)}`,
+    `[smoke] startup trace=${startupTrace}`,
     `[smoke] process pid=${appProcess.pid ?? 'none'} exit=${appProcess.exitCode ?? 'running'} signal=${appProcess.signalCode ?? 'none'}`,
     appProcessError ? `[smoke] spawn error=${appProcessError.stack ?? appProcessError}` : '',
     appOutput,

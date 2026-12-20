@@ -1169,6 +1169,12 @@ try {
     .replaceAll('%', '%25')
     .replaceAll('\r', '%0D')
     .replaceAll('\n', '%0A')
+  const debugProbe = await fetch(`http://127.0.0.1:${debugPort}/json/version`)
+    .then(async (response) => ({
+      status: response.status,
+      body: (await response.text()).slice(0, 2_000),
+    }))
+    .catch((probeError) => ({ error: String(probeError) }))
   console.error(`::error title=Packaged retirement smoke failed::${annotation}`)
   console.error([
     `[smoke] runner=${execFileSync('/usr/bin/uname', ['-a'], { encoding: 'utf8' }).trim()}`,

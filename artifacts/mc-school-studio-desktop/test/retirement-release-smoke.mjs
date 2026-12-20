@@ -445,6 +445,7 @@ function spawnPackagedApp() {
     env: {
       ...process.env,
       CI: 'true',
+      MC_SCHOOL_STUDIO_SMOKE_DEBUG_PORT: String(debugPort),
       MC_SCHOOL_STUDIO_SMOKE_API_URL: apiUrl,
       MC_SCHOOL_STUDIO_SMOKE_SKIP_BROWSER: '1',
       MC_SCHOOL_STUDIO_SMOKE_USER_DATA_DIR: userDataDir,

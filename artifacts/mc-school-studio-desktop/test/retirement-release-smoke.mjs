@@ -438,7 +438,10 @@ async function stopAppProcess(child) {
 }
 
 function spawnPackagedApp() {
-  const child = spawn(appExecutable, [`--remote-debugging-port=${debugPort}`], {
+  const child = spawn(appExecutable, [
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${userDataDir}`,
+  ], {
     env: {
       ...process.env,
       CI: 'true',

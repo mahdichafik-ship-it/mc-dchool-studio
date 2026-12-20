@@ -5,6 +5,7 @@ on:
     branches:
       - feature/desktop-batch-qr-import
     paths:
+      - ".github/workflows/desktop-batch-qr-import-macos.yml"
       - "artifacts/mc-school-studio-desktop/**"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -76,15 +77,37 @@ jobs:
           EXPECTED_ARCH: ${{ matrix.architecture }}
         run: |
           set -euo pipefail
-          app_path="$(find artifacts/mc-school-studio-desktop/dist/development \
-            -type d -name 'Volume Capture.app' -print -quit)"
-          test -n "$app_path"
+          output_root="artifacts/mc-school-studio-desktop/dist/development"
+          echo "Packaged app bundles:"
+          find "$output_root" -type d -name '*.app' -print
+          app_path="$(find "$output_root" -type d -name '*.app' -print -quit)"
+          if [ -z "$app_path" ]; then
+            echo "::error::No .app bundle was created under $output_root"
+            find "$output_root" -maxdepth 5 -print || true
+            exit 1
+          fi
+          echo "App bundle: $app_path"
           executable="$app_path/Contents/MacOS/MC School Studio"
-          test -x "$executable"
-          actual_arch="$(lipo -archs "$executable")"
+          if [ ! -f "$executable" ]; then
+            echo "::error::Expected executable was not found: $executable"
+            ls -la "$app_path/Contents/MacOS" || true
+            exit 1
+          fi
+          if [ ! -x "$executable" ]; then
+            echo "::error::Packaged executable is not executable: $executable"
+            exit 1
+          fi
+          actual_arch="$(lipo -archs "$executable" 2>&1)" || {
+            echo "::error::Could not inspect executable architecture: $actual_arch"
+            exit 1
+          }
           expected_arch="$EXPECTED_ARCH"
           if [ "$expected_arch" = "x64" ]; then expected_arch="x86_64"; fi
-          test "$actual_arch" = "$expected_arch"
+          echo "Packaged architecture: actual=$actual_arch expected=$expected_arch"
+          if [ "$actual_arch" != "$expected_arch" ]; then
+            echo "::error::Packaged architecture does not match the runner."
+            exit 1
+          fi
           APP_BUNDLE_PATH="$app_path" EXPECTED_ARCH="$EXPECTED_ARCH" \
             pnpm --filter @workspace/mc-school-studio-desktop exec \
             node test/mac-packaged-launch-smoke.mjs

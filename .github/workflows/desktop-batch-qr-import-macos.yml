@@ -5,6 +5,7 @@ on:
     branches:
       - feature/desktop-batch-qr-import
     paths:
+      - ".github/workflows/desktop-batch-qr-import-macos.yml"
       - "artifacts/mc-school-studio-desktop/**"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -85,6 +86,7 @@ jobs:
             find "$output_root" -maxdepth 5 -print || true
             exit 1
           fi
+          app_path="$(cd "$app_path" && pwd)"
           echo "App bundle: $app_path"
           executable_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \
             "$app_path/Contents/Info.plist")"

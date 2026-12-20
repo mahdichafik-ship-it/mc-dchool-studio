@@ -596,6 +596,7 @@ export function ensureBatchQrImportTables(sqlite: SqliteSchemaDatabase): void {
       student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
       status TEXT NOT NULL DEFAULT 'needs_review',
       reason TEXT,
+      portrait_confirmed INTEGER NOT NULL DEFAULT 0,
       is_qr_slate INTEGER NOT NULL DEFAULT 0,
       manual_override INTEGER NOT NULL DEFAULT 0,
       imported_photo_id INTEGER REFERENCES photos(id) ON DELETE SET NULL,
@@ -624,5 +625,15 @@ export function ensureBatchQrImportTables(sqlite: SqliteSchemaDatabase): void {
 
     CREATE INDEX IF NOT EXISTS batch_qr_import_events_batch_time
       ON batch_qr_import_events(batch_id, created_at);
+  `)
+  ensureColumn(sqlite, 'batch_qr_import_items', 'portrait_confirmed', 'INTEGER NOT NULL DEFAULT 0')
+  sqlite.exec(`
+    UPDATE batch_qr_import_items
+    SET status = 'needs_review',
+        reason = COALESCE(NULLIF(reason, ''), 'Confirm this is an individual portrait or mark it as a group photo.'),
+        updated_at = datetime('now')
+    WHERE status = 'ready'
+      AND portrait_confirmed = 0
+      AND is_qr_slate = 0;
   `)
 }

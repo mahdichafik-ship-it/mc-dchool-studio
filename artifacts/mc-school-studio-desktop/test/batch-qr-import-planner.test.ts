@@ -57,14 +57,14 @@ test('repeated student QR sequences combine into the same student assignment', (
   ]
 
   const plan = planBatchQrImport(project, students, candidates)
-  const readyForA = plan.filter((item) => item.status === 'ready' && item.studentId === 10)
-  const readyForB = plan.filter((item) => item.status === 'ready' && item.studentId === 20)
+  const reviewForA = plan.filter((item) => item.status === 'needs_review' && item.studentId === 10)
+  const reviewForB = plan.filter((item) => item.status === 'needs_review' && item.studentId === 20)
   const slates = plan.filter((item) => item.isQrSlate)
 
-  assert.equal(readyForA.length, 5)
-  assert.equal(readyForB.length, 2)
+  assert.equal(reviewForA.length, 5)
+  assert.equal(reviewForB.length, 2)
   assert.equal(slates.length, 3)
-  assert.equal(plan.filter((item) => item.status === 'needs_review').length, 0)
+  assert.equal(plan.filter((item) => item.status === 'ready').length, 0)
 })
 
 test('an unreadable QR-like frame holds following portraits until the next valid QR', () => {
@@ -82,7 +82,7 @@ test('an unreadable QR-like frame holds following portraits until the next valid
   assert.equal(plan[2].isQrSlate, true)
   assert.equal(plan[3].status, 'needs_review')
   assert.equal(plan[3].studentId, null)
-  assert.equal(plan[5].status, 'ready')
+  assert.equal(plan[5].status, 'needs_review')
   assert.equal(plan[5].studentId, 20)
 })
 
@@ -95,7 +95,7 @@ test('portraits before the first valid QR stay in review', () => {
 
   assert.equal(plan[0].status, 'needs_review')
   assert.match(plan[0].reason ?? '', /before a verified QR/)
-  assert.equal(plan[2].status, 'ready')
+  assert.equal(plan[2].status, 'needs_review')
   assert.equal(plan[2].studentId, 10)
 })
 
@@ -141,7 +141,7 @@ test('JPEG and RAW companions inherit the same sequence and QR slate status', ()
     candidate(3, 'DSC_0002.NEF', { fileRole: 'RAW' }),
   ])
 
-  assert.equal(plan[2].status, 'ready')
+  assert.equal(plan[2].status, 'needs_review')
   assert.equal(plan[2].studentId, 10)
   assert.equal(plan[2].sequenceId, plan[1].sequenceId)
 })
@@ -185,9 +185,9 @@ test('keeps QR timelines independent when multiple camera bodies share a card fo
   const byName = new Map(plan.map((item) => [item.candidate.fileName, item]))
 
   assert.equal(byName.get('B-0001.JPG')?.status, 'needs_review')
-  assert.equal(byName.get('A-0002.JPG')?.status, 'ready')
+  assert.equal(byName.get('A-0002.JPG')?.status, 'needs_review')
   assert.equal(byName.get('A-0002.JPG')?.studentId, 10)
-  assert.equal(byName.get('B-0003.JPG')?.status, 'ready')
+  assert.equal(byName.get('B-0003.JPG')?.status, 'needs_review')
   assert.equal(byName.get('B-0003.JPG')?.studentId, 20)
 })
 

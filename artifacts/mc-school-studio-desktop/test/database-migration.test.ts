@@ -437,6 +437,9 @@ test('batch QR import migration is additive and safely repeatable', () => {
     INSERT INTO captures (id, project_id) VALUES (4, 1);
   `])
   const sqlite = {
+    pragma(source: string) {
+      return JSON.parse(execFileSync('sqlite3', ['-json', dbPath, `PRAGMA ${source}`], { encoding: 'utf8' }))
+    },
     exec(source: string) {
       execFileSync('sqlite3', [dbPath, source])
     },
@@ -452,7 +455,9 @@ test('batch QR import migration is additive and safely repeatable', () => {
         (batch_id, project_id, file_order, source_path, staged_path, file_name, file_role,
          time_source, content_hash, status, student_id)
       VALUES ('batch-1', 1, 1, '/card/IMG_1.JPG', '/stage/IMG_1.JPG', 'IMG_1.JPG',
-              'JPEG', 'exif', 'hash-1', 'needs_review', 2);
+              'JPEG', 'exif', 'hash-1', 'needs_review', 2),
+             ('batch-1', 1, 2, '/card/IMG_2.JPG', '/stage/IMG_2.JPG', 'IMG_2.JPG',
+              'JPEG', 'exif', 'hash-2', 'ready', 2);
       INSERT INTO batch_qr_import_events
         (batch_id, item_id, event_type, source_file_name, new_student_id)
       VALUES ('batch-1', 1, 'manual_assignment', 'IMG_1.JPG', 2);
@@ -466,7 +471,8 @@ test('batch QR import migration is additive and safely repeatable', () => {
         (SELECT COUNT(*) FROM photos WHERE id = 3 AND file_path = '/existing/photo.jpg') AS photos,
         (SELECT COUNT(*) FROM captures WHERE id = 4) AS captures,
         (SELECT COUNT(*) FROM batch_qr_import_batches) AS batches,
-        (SELECT COUNT(*) FROM batch_qr_import_items WHERE status = 'needs_review') AS pending_items,
+        (SELECT COUNT(*) FROM batch_qr_import_items WHERE status = 'needs_review' AND portrait_confirmed = 0) AS pending_items,
+        (SELECT COUNT(*) FROM batch_qr_import_items WHERE status = 'ready') AS ready_items,
         (SELECT COUNT(*) FROM batch_qr_import_events WHERE event_type = 'manual_assignment') AS audit_events
     `], { encoding: 'utf8' })) as Array<Record<string, number>>
 
@@ -476,8 +482,104 @@ test('batch QR import migration is additive and safely repeatable', () => {
       photos: 1,
       captures: 1,
       batches: 1,
-      pending_items: 1,
+      pending_items: 2,
+      ready_items: 0,
       audit_events: 1,
+    })
+  } finally {
+    unlinkSync(dbPath)
+  }
+})
+
+test('adds portrait confirmation to older batches and holds legacy ready photos', () => {
+  const dbPath = join(tmpdir(), `mc-school-batch-portrait-confirmation-${process.pid}.sqlite`)
+  execFileSync('sqlite3', [dbPath, `
+    CREATE TABLE projects (id INTEGER PRIMARY KEY, school_name TEXT NOT NULL);
+    CREATE TABLE classes (id INTEGER PRIMARY KEY);
+    CREATE TABLE students (id INTEGER PRIMARY KEY, project_id INTEGER);
+    CREATE TABLE photos (id INTEGER PRIMARY KEY);
+    CREATE TABLE captures (id INTEGER PRIMARY KEY);
+    CREATE TABLE batch_qr_import_batches (
+      id TEXT PRIMARY KEY,
+      project_id INTEGER NOT NULL,
+      source_label TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'scanning',
+      total_files INTEGER NOT NULL DEFAULT 0,
+      processed_files INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE batch_qr_import_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL,
+      project_id INTEGER NOT NULL,
+      sequence_id TEXT,
+      file_order INTEGER NOT NULL,
+      source_path TEXT NOT NULL,
+      staged_path TEXT NOT NULL,
+      thumbnail_path TEXT,
+      archive_path TEXT,
+      file_name TEXT NOT NULL,
+      file_role TEXT NOT NULL,
+      captured_at TEXT,
+      time_source TEXT NOT NULL,
+      camera_label TEXT,
+      content_hash TEXT NOT NULL,
+      qr_status TEXT NOT NULL DEFAULT 'none',
+      qr_payload TEXT,
+      qr_project_name TEXT,
+      qr_class_name TEXT,
+      detected_student_id INTEGER,
+      student_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'needs_review',
+      reason TEXT,
+      is_qr_slate INTEGER NOT NULL DEFAULT 0,
+      manual_override INTEGER NOT NULL DEFAULT 0,
+      imported_photo_id INTEGER,
+      imported_capture_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(batch_id, source_path)
+    );
+    CREATE TABLE batch_qr_import_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL,
+      item_id INTEGER,
+      event_type TEXT NOT NULL,
+      source_file_name TEXT,
+      previous_student_id INTEGER,
+      new_student_id INTEGER,
+      details TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    INSERT INTO projects VALUES (1, 'Existing school');
+    INSERT INTO batch_qr_import_batches (id, project_id, source_label, status)
+      VALUES ('legacy-batch', 1, 'Existing card', 'review');
+    INSERT INTO batch_qr_import_items
+      (batch_id, project_id, file_order, source_path, staged_path, file_name, file_role,
+       time_source, content_hash, status, student_id)
+      VALUES ('legacy-batch', 1, 1, '/card/IMG_1.JPG', '/stage/IMG_1.JPG', 'IMG_1.JPG',
+              'JPEG', 'exif', 'legacy-hash', 'ready', 1);
+  `])
+  const sqlite = {
+    pragma(source: string) {
+      return JSON.parse(execFileSync('sqlite3', ['-json', dbPath, `PRAGMA ${source}`], { encoding: 'utf8' }))
+    },
+    exec(source: string) {
+      execFileSync('sqlite3', [dbPath, source])
+    },
+  }
+
+  try {
+    ensureBatchQrImportTables(sqlite)
+    ensureBatchQrImportTables(sqlite)
+    const result = JSON.parse(execFileSync('sqlite3', ['-json', dbPath, `
+      SELECT status, portrait_confirmed, reason FROM batch_qr_import_items WHERE id = 1
+    `], { encoding: 'utf8' })) as Array<{ status: string; portrait_confirmed: number; reason: string }>
+    assert.deepEqual(result[0], {
+      status: 'needs_review',
+      portrait_confirmed: 0,
+      reason: 'Confirm this is an individual portrait or mark it as a group photo.',
     })
   } finally {
     unlinkSync(dbPath)

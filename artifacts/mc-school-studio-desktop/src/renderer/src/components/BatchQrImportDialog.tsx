@@ -52,6 +52,8 @@ export interface BatchQrImportDialogProps {
   onSelectBatch: (batchId: string) => void
   onAssignItem: (itemId: number, studentId: number) => void
   onAssignSequence: (sequenceId: string, studentId: number) => void
+  onConfirmPortrait: (itemId: number) => void
+  onSetGroupPhoto: (itemId: number, isGroupPhoto: boolean) => void
   onSetQrSlate: (itemId: number, isQrSlate: boolean) => void
   onSplitBefore: (itemId: number, studentId: number) => void
   onMergeSequences: (sequenceIds: string[], studentId: number) => void
@@ -62,6 +64,7 @@ export interface BatchQrImportDialogProps {
 const itemStatusLabel: Record<BatchQrImportItem['status'], string> = {
   ready: 'Ready',
   needs_review: 'Review',
+  group_photo: 'Group photo',
   qr_slate: 'QR slate',
   duplicate: 'Duplicate',
   skipped: 'Skipped',
@@ -95,6 +98,7 @@ function StatusPill({ status }: { status: BatchQrImportItem['status'] }) {
   const styles: Record<BatchQrImportItem['status'], string> = {
     ready: 'border-teal-200 bg-teal-50 text-teal-800',
     needs_review: 'border-amber-300 bg-amber-50 text-amber-900',
+    group_photo: 'border-violet-200 bg-violet-50 text-violet-900',
     qr_slate: 'border-slate-300 bg-slate-100 text-slate-700',
     duplicate: 'border-orange-200 bg-orange-50 text-orange-800',
     skipped: 'border-slate-200 bg-slate-50 text-slate-500',
@@ -112,12 +116,14 @@ function StudentSelect({
   students,
   value,
   onChange,
+  disabled,
   className,
   ariaLabel,
 }: {
   students: BatchQrImportStudent[]
   value: string
   onChange: (value: string) => void
+  disabled?: boolean
   className?: string
   ariaLabel: string
 }) {
@@ -126,6 +132,7 @@ function StudentSelect({
       aria-label={ariaLabel}
       value={value}
       onChange={(event) => onChange(event.target.value)}
+      disabled={disabled}
       className={cn(
         'h-8 min-w-0 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-medium text-slate-700 outline-none transition focus:border-teal-600 focus:ring-2 focus:ring-teal-700/15',
         className,
@@ -148,6 +155,8 @@ function BatchQrImportItemRow({
   order,
   disabled,
   onAssign,
+  onConfirmPortrait,
+  onSetGroupPhoto,
   onSetQrSlate,
   onSplitBefore,
   onSkip,
@@ -158,6 +167,8 @@ function BatchQrImportItemRow({
   order: number
   disabled: boolean
   onAssign: (studentId: number) => void
+  onConfirmPortrait: () => void
+  onSetGroupPhoto: (isGroupPhoto: boolean) => void
   onSetQrSlate: (isQrSlate: boolean) => void
   onSplitBefore: (studentId: number) => void
   onSkip: () => void
@@ -173,7 +184,8 @@ function BatchQrImportItemRow({
     <div className={cn(
       'grid grid-cols-[54px_minmax(0,1fr)] gap-2.5 border-t border-slate-100 px-3 py-2.5 first:border-t-0 sm:grid-cols-[54px_minmax(170px,1.15fr)_minmax(125px,.85fr)_auto] sm:items-center',
       item.manualOverride && 'bg-teal-50/55',
-      item.status === 'needs_review' && 'bg-amber-50/35',
+      (item.status === 'needs_review' || (item.status === 'ready' && !item.portraitConfirmed)) && 'bg-amber-50/35',
+      item.status === 'group_photo' && 'bg-violet-50/50',
       item.status === 'skipped' && 'opacity-65',
     )}>
       <div className="relative size-[54px] overflow-hidden rounded border border-slate-200 bg-slate-100">
@@ -245,6 +257,7 @@ function BatchQrImportItemRow({
           students={students}
           value={assignedStudentId}
           onChange={(value) => value && onAssign(Number(value))}
+          disabled={!canEdit || item.status === 'group_photo'}
           className="h-7 w-[155px] text-[10px]"
           ariaLabel={`Assign ${item.fileName} to student`}
         />
@@ -252,7 +265,7 @@ function BatchQrImportItemRow({
           type="button"
           variant="outline"
           size="sm"
-          disabled={!canEdit || !assignedStudentId}
+          disabled={!canEdit || item.status === 'group_photo' || !assignedStudentId}
           onClick={() => assignedStudentId && onAssign(Number(assignedStudentId))}
           className="h-7 px-2 text-[9px]"
           title="Assign this image to the selected student"
@@ -263,7 +276,7 @@ function BatchQrImportItemRow({
           type="button"
           variant={item.isQrSlate ? 'secondary' : 'ghost'}
           size="sm"
-          disabled={!canEdit || item.fileRole === 'RAW'}
+          disabled={!canEdit || item.status === 'group_photo' || item.fileRole === 'RAW'}
           onClick={() => onSetQrSlate(!item.isQrSlate)}
           className="h-7 px-2 text-[9px]"
           title={item.isQrSlate ? 'Mark as an ordinary photo' : 'Mark as a QR slate'}
@@ -274,13 +287,53 @@ function BatchQrImportItemRow({
           type="button"
           variant="ghost"
           size="sm"
-          disabled={!canEdit || !assignedStudentId || item.fileRole === 'RAW' || item.isQrSlate}
+          disabled={!canEdit || item.status === 'group_photo' || !assignedStudentId || item.fileRole === 'RAW' || item.isQrSlate}
           onClick={() => assignedStudentId && onSplitBefore(Number(assignedStudentId))}
           className="h-7 px-2 text-[9px]"
           title="Start a new sequence before this photo"
         >
           <Scissors className="size-3" /> Split
         </Button>
+        {item.status === 'group_photo' ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!canEdit}
+            onClick={() => onSetGroupPhoto(false)}
+            className="h-7 border-violet-200 px-2 text-[9px] text-violet-900"
+            title="Remove the group-photo mark; the image still requires review"
+          >
+            Unmark group
+          </Button>
+        ) : (
+          <>
+            {item.status === 'needs_review' && item.studentId !== null && !item.isQrSlate && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!canEdit}
+                onClick={onConfirmPortrait}
+                className="h-7 border-teal-300 px-2 text-[9px] font-bold text-teal-900"
+                title="Confirm this is an individual portrait for the assigned student"
+              >
+                <CheckCircle2 className="size-3" /> Confirm portrait
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={!canEdit || item.fileRole === 'RAW' || item.isQrSlate}
+              onClick={() => onSetGroupPhoto(true)}
+              className="h-7 px-2 text-[9px] text-violet-900 hover:bg-violet-50"
+              title="Keep this image out of individual student portraits"
+            >
+              Mark group
+            </Button>
+          </>
+        )}
         <Button
           type="button"
           variant="ghost"
@@ -311,6 +364,8 @@ export function BatchQrImportDialog({
   onSelectBatch,
   onAssignItem,
   onAssignSequence,
+  onConfirmPortrait,
+  onSetGroupPhoto,
   onSetQrSlate,
   onSplitBefore,
   onMergeSequences,
@@ -347,8 +402,17 @@ export function BatchQrImportDialog({
         .some((value) => value?.toLocaleLowerCase().includes(search)),
     )
     : allUnsequencedItems
-  const readyCount = selectedBatch?.items.filter((item) => item.status === 'ready').length ?? 0
-  const reviewCount = selectedBatch?.items.filter((item) => item.status === 'needs_review' || item.status === 'failed').length ?? 0
+  const readyCount = selectedBatch?.items.filter((item) =>
+    item.fileRole === 'JPEG' && item.status === 'ready' && item.portraitConfirmed,
+  ).length ?? 0
+  const reviewCount = selectedBatch?.items.filter((item) =>
+    item.status === 'needs_review'
+    || item.status === 'failed'
+    || (item.status === 'ready' && !item.portraitConfirmed),
+  ).length ?? 0
+  const groupPhotoCount = selectedBatch?.items.filter((item) =>
+    item.fileRole === 'JPEG' && item.status === 'group_photo',
+  ).length ?? 0
   const confirmedSlateCount = selectedBatch?.items.filter((item) =>
     item.isQrSlate && (item.status === 'qr_slate'
       || (item.status === 'failed' && (item.manualOverride || item.qrStatus === 'verified'))),
@@ -357,10 +421,13 @@ export function BatchQrImportDialog({
     ? Math.min(100, Math.round((progress.processedFiles / progress.totalFiles) * 100))
     : 0
   const canCommit = Boolean(selectedBatch
-    && (readyCount > 0 || confirmedSlateCount > 0)
+    && (readyCount > 0 || confirmedSlateCount > 0 || groupPhotoCount > 0)
     && !busy
     && selectedBatch.status !== 'scanning'
     && selectedBatch.status !== 'importing')
+  const commitButtonLabel = readyCount > 0 || confirmedSlateCount > 0
+    ? `Commit ${readyCount} confirmed portraits${confirmedSlateCount > 0 ? ` + ${confirmedSlateCount} slates` : ''}`
+    : `Save ${groupPhotoCount} group-photo holds`
   const targetStudent = targetStudentId ? Number(targetStudentId) : null
 
   useEffect(() => {
@@ -401,7 +468,9 @@ export function BatchQrImportDialog({
           <div className="flex items-center gap-2 text-[10px] font-extrabold uppercase tracking-[.16em] text-teal-800">
             <ScanLine className="size-4" /> Desktop import · {projectName}
           </div>
-          <p className="mt-1 text-xs text-slate-500">Review camera-card sequences before assigning photos to students.</p>
+          <p className="mt-1 text-xs text-slate-500">
+            Confirm each individual portrait before import. Mark class or group images so they stay out of student folders.
+          </p>
         </div>
         <button type="button" onClick={onClose} aria-label="Close batch QR import" className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700">
           <X className="size-5" />
@@ -492,7 +561,9 @@ export function BatchQrImportDialog({
                                 'bg-slate-100 text-slate-600',
                         )}>{batch.status}</span>
                       </div>
-                      <p className="mt-1 text-[9px] text-slate-500">{batch.processedFiles}/{batch.totalFiles} files · {batch.needsReviewCount} review</p>
+                      <p className="mt-1 text-[9px] text-slate-500">
+                        {batch.processedFiles}/{batch.totalFiles} files · {batch.needsReviewCount} review · {batch.groupPhotoCount} group
+                      </p>
                       <p className="mt-0.5 truncate text-[9px] text-slate-400">{new Date(batch.updatedAt).toLocaleString()}</p>
                       {active && <span className="mt-1 inline-flex items-center gap-1 text-[9px] font-bold text-teal-800"><Check className="size-3" /> Open for review</span>}
                     </button>
@@ -530,6 +601,7 @@ export function BatchQrImportDialog({
                 <div className="flex gap-1.5">
                   <span className="rounded border border-teal-200 bg-teal-50 px-2 py-1 text-[9px] font-bold text-teal-900">{readyCount} ready</span>
                   <span className={cn('rounded border px-2 py-1 text-[9px] font-bold', reviewCount ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-slate-200 bg-slate-50 text-slate-600')}>{reviewCount} in review</span>
+                  {groupPhotoCount > 0 && <span className="rounded border border-violet-200 bg-violet-50 px-2 py-1 text-[9px] font-bold text-violet-900">{groupPhotoCount} group photos held</span>}
                   <span className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[9px] font-bold text-slate-600">{selectedBatch.importedCount} imported</span>
                 </div>
               </div>
@@ -569,7 +641,7 @@ export function BatchQrImportDialog({
             {selectedBatch.status === 'partial' && (
               <div className="flex items-start gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-[10px] text-amber-900 sm:px-6">
                 <AlertTriangle className="mt-px size-3.5 shrink-0" />
-                <p><strong>Partial batch.</strong> Ready photos can be committed now; unresolved, failed, or skipped items stay in review and are not assigned automatically.</p>
+                <p><strong>Partial batch.</strong> Only portraits you confirmed can be imported. Unreviewed files and group-photo holds stay out of student folders.</p>
               </div>
             )}
             {selectedBatch.status === 'interrupted' && (
@@ -590,8 +662,17 @@ export function BatchQrImportDialog({
                 {visibleSequences.map((sequence, index) => {
                   const selected = selectedSequenceIds.includes(sequence.id)
                   const expanded = search.length > 0 || expandedSequenceIds.includes(sequence.id)
-                  const readyInSequence = sequence.items.filter((item) => item.status === 'ready').length
-                  const reviewInSequence = sequence.items.filter((item) => item.status === 'needs_review' || item.status === 'failed').length
+                  const readyInSequence = sequence.items.filter((item) =>
+                    item.fileRole === 'JPEG' && item.status === 'ready' && item.portraitConfirmed,
+                  ).length
+                  const reviewInSequence = sequence.items.filter((item) =>
+                    item.status === 'needs_review'
+                    || item.status === 'failed'
+                    || (item.status === 'ready' && !item.portraitConfirmed),
+                  ).length
+                  const groupInSequence = sequence.items.filter((item) =>
+                    item.fileRole === 'JPEG' && item.status === 'group_photo',
+                  ).length
                   return (
                     <section key={sequence.id} className={cn(
                       'overflow-hidden rounded-lg border bg-white shadow-[0_1px_2px_rgba(16,35,31,.04)]',
@@ -627,6 +708,7 @@ export function BatchQrImportDialog({
                               <span className="text-[9px] text-slate-400">{sequence.items.length} images</span>
                               <span className="text-[9px] font-semibold text-teal-800">{readyInSequence} ready</span>
                               {reviewInSequence > 0 && <span className="text-[9px] font-semibold text-amber-800">{reviewInSequence} review</span>}
+                              {groupInSequence > 0 && <span className="text-[9px] font-semibold text-violet-800">{groupInSequence} group held</span>}
                             </div>
                             <p className={cn(
                               'mt-0.5 truncate text-[10px]',
@@ -672,6 +754,8 @@ export function BatchQrImportDialog({
                           order={itemIndex + 1}
                           disabled={busy}
                           onAssign={(studentId) => runAction(() => onAssignItem(item.id, studentId), 'Photo could not be assigned.')}
+                          onConfirmPortrait={() => runAction(() => onConfirmPortrait(item.id), 'Portrait confirmation failed.')}
+                          onSetGroupPhoto={(isGroupPhoto) => runAction(() => onSetGroupPhoto(item.id, isGroupPhoto), 'Group-photo status could not be changed.')}
                           onSetQrSlate={(isQrSlate) => runAction(() => onSetQrSlate(item.id, isQrSlate), 'QR slate status could not be changed.')}
                           onSplitBefore={(studentId) => runAction(() => onSplitBefore(item.id, studentId), 'Sequence could not be split.')}
                           onSkip={() => runAction(() => onSkipItem(item.id), 'Photo could not be skipped.')}
@@ -697,6 +781,8 @@ export function BatchQrImportDialog({
                         order={itemIndex + 1}
                         disabled={busy}
                         onAssign={(studentId) => runAction(() => onAssignItem(item.id, studentId), 'Photo could not be assigned.')}
+                        onConfirmPortrait={() => runAction(() => onConfirmPortrait(item.id), 'Portrait confirmation failed.')}
+                        onSetGroupPhoto={(isGroupPhoto) => runAction(() => onSetGroupPhoto(item.id, isGroupPhoto), 'Group-photo status could not be changed.')}
                         onSetQrSlate={(isQrSlate) => runAction(() => onSetQrSlate(item.id, isQrSlate), 'QR slate status could not be changed.')}
                         onSplitBefore={(studentId) => runAction(() => onSplitBefore(item.id, studentId), 'Sequence could not be split.')}
                         onSkip={() => runAction(() => onSkipItem(item.id), 'Photo could not be skipped.')}
@@ -717,12 +803,12 @@ export function BatchQrImportDialog({
 
       <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
         <div className="flex min-w-0 items-center gap-2 text-[9px] leading-relaxed text-slate-500">
-          {reviewCount > 0 ? <AlertTriangle className="size-3.5 shrink-0 text-amber-700" /> : <ShieldCheck className="size-3.5 shrink-0 text-teal-700" />}
+          {reviewCount > 0 || groupPhotoCount > 0 ? <AlertTriangle className="size-3.5 shrink-0 text-amber-700" /> : <ShieldCheck className="size-3.5 shrink-0 text-teal-700" />}
           <span>
             {selectedBatch
-              ? reviewCount > 0
-                ? `${reviewCount} uncertain item${reviewCount === 1 ? '' : 's'} remain in review. Only ready photos and confirmed QR slates will be committed.`
-                : 'Manual assignments remain authoritative. Ready photos are imported and confirmed QR slates are archived separately.'
+              ? reviewCount > 0 || groupPhotoCount > 0
+                ? `${reviewCount} item${reviewCount === 1 ? '' : 's'} still need review; ${groupPhotoCount} group photo${groupPhotoCount === 1 ? '' : 's'} stay out of student folders. Only confirmed portraits and QR slates are committed.`
+                : 'Only portraits you confirmed are imported. Confirmed QR slates are archived separately.'
               : 'Choose a saved batch or scan a folder to continue.'}
           </span>
         </div>
@@ -735,11 +821,11 @@ export function BatchQrImportDialog({
             disabled={!canCommit}
             onClick={() => void runAction(onCommit, 'Ready photos could not be committed.')}
             className="h-8 bg-teal-700 px-3 text-[10px] font-bold uppercase tracking-wide hover:bg-teal-800"
-            title={canCommit ? 'Import ready photos and archive confirmed QR slates; uncertain items remain in review' : 'No ready photos or confirmed QR slates can be committed yet'}
+            title={canCommit ? 'Import confirmed portraits, archive QR slates, and retain group-photo holds' : 'No confirmed portraits, QR slates, or group-photo holds can be committed yet'}
           >
             {busy && progress?.phase === 'importing'
               ? <><LoaderCircle className="size-3.5 animate-spin" /> Committing</>
-              : <><ArrowDownToLine className="size-3.5" /> Commit {readyCount} photos{confirmedSlateCount > 0 ? ` + ${confirmedSlateCount} slates` : ''}</>}
+              : <><ArrowDownToLine className="size-3.5" /> {commitButtonLabel}</>}
           </Button>
         </div>
       </footer>

@@ -278,8 +278,15 @@ function studentLookup(db: DesktopDb, projectId: number) {
 
 function countBatchItems(rows: BatchItemRow[]) {
   return {
-    readyCount: rows.filter((row) => row.status === 'ready').length,
-    needsReviewCount: rows.filter((row) => row.status === 'needs_review' || row.status === 'failed').length,
+    readyCount: rows.filter((row) =>
+      row.fileRole === 'JPEG' && row.status === 'ready' && row.portraitConfirmed,
+    ).length,
+    needsReviewCount: rows.filter((row) =>
+      row.status === 'needs_review'
+      || row.status === 'failed'
+      || (row.status === 'ready' && !row.portraitConfirmed),
+    ).length,
+    groupPhotoCount: rows.filter((row) => row.fileRole === 'JPEG' && row.status === 'group_photo').length,
     duplicateCount: rows.filter((row) => row.status === 'duplicate').length,
     importedCount: rows.filter((row) => row.status === 'imported').length,
   }
@@ -306,6 +313,7 @@ function toItemDto(
     status: row.status,
     qrStatus: row.qrStatus,
     reason: row.reason,
+    portraitConfirmed: row.portraitConfirmed,
     studentId: row.studentId,
     studentName: assigned ? `${assigned.firstName} ${assigned.lastName}` : null,
     suggestedStudentId: assigned ? null : suggestedId,
@@ -392,6 +400,7 @@ function listBatches(db: DesktopDb, projectId: number): BatchQrImportBatchSummar
       totalFiles: batch.totalFiles,
       processedFiles: batch.processedFiles,
       needsReviewCount: counts.needsReviewCount,
+      groupPhotoCount: counts.groupPhotoCount,
       importedCount: counts.importedCount,
       createdAt: batch.createdAt,
       updatedAt: batch.updatedAt,
@@ -647,6 +656,7 @@ async function scanCameraCard(
         fileOrder,
         sequenceId: plan.sequenceId,
         status,
+        portraitConfirmed: false,
         qrStatus: plan.qrStatus,
         studentId: plan.studentId,
         detectedStudentId: plan.detectedStudentId,
@@ -723,12 +733,22 @@ function updateAssignedItems(
   db.transaction((tx) => {
     for (const item of items) {
       if (item.status === 'imported' || item.status === 'skipped' || item.status === 'duplicate') continue
+      if (item.status === 'group_photo') {
+        if (sequenceId) {
+          tx.update(batchQrImportItemsTable).set({
+            sequenceId,
+            updatedAt: timestamp,
+          }).where(eq(batchQrImportItemsTable.id, item.id)).run()
+        }
+        continue
+      }
       if (item.isQrSlate) {
         tx.update(batchQrImportItemsTable).set({
           ...(sequenceId ? { sequenceId } : {}),
           studentId: null,
           detectedStudentId: studentId,
           status: 'qr_slate',
+          portraitConfirmed: false,
           manualOverride: true,
           reason: 'QR slate confirmed; this frame will not enter the student photo folder.',
           updatedAt: timestamp,
@@ -738,9 +758,12 @@ function updateAssignedItems(
         tx.update(batchQrImportItemsTable).set({
           ...(sequenceId ? { sequenceId } : {}),
           studentId,
-          status: sourceExists ? 'ready' : 'failed',
+          status: sourceExists ? 'needs_review' : 'failed',
+          portraitConfirmed: false,
           manualOverride: true,
-          reason: sourceExists ? reason : 'The staged source file is unavailable; rescan the camera card.',
+          reason: sourceExists
+            ? `${reason} Confirm this is an individual portrait or mark it as a group photo.`
+            : 'The staged source file is unavailable; rescan the camera card.',
           updatedAt: timestamp,
         }).where(eq(batchQrImportItemsTable.id, item.id)).run()
       }
@@ -777,7 +800,10 @@ function assignSequence(
   )).all()
   if (!rows.length) throw new Error('That sequence is no longer available.')
   const editable = rows.filter((row) =>
-    row.status !== 'imported' && row.status !== 'skipped' && row.status !== 'duplicate',
+    row.status !== 'imported'
+    && row.status !== 'skipped'
+    && row.status !== 'duplicate'
+    && row.status !== 'group_photo',
   )
   if (!editable.length) throw new Error('That sequence has no photos left to assign.')
   updateAssignedItems(db, batchId, editable, studentId, 'Manually assigned by the photographer.')
@@ -803,6 +829,9 @@ function assignItem(
   validateStudentInProject(db, projectId, studentId)
   const item = getItemOrThrow(db, batchId, itemId)
   assertItemEditable(item)
+  if (item.status === 'group_photo') {
+    throw new Error('Unmark this group photo before assigning it to a student.')
+  }
   if (item.isQrSlate && item.sequenceId) {
     return assignSequence(db, projectId, batchId, item.sequenceId, studentId)
   }
@@ -810,7 +839,10 @@ function assignItem(
     .where(eq(batchQrImportItemsTable.batchId, batchId))
     .all()
   const paired = pairRows(rows, item).filter((row) =>
-    row.status !== 'imported' && row.status !== 'skipped' && row.status !== 'duplicate',
+    row.status !== 'imported'
+    && row.status !== 'skipped'
+    && row.status !== 'duplicate'
+    && row.status !== 'group_photo',
   )
   const sequenceId = item.sequenceId ?? `${batchId}:manual:${item.id}`
   updateAssignedItems(
@@ -821,6 +853,124 @@ function assignItem(
     'Manually assigned by the photographer.',
     sequenceId,
   )
+  updateBatchTimestamp(db, batchId)
+  return loadBatch(db, projectId, batchId)
+}
+
+function confirmPortrait(
+  db: DesktopDb,
+  projectId: number,
+  batchId: string,
+  itemId: number,
+): BatchQrImportBatch {
+  projectForImport(db, projectId)
+  getReviewableBatch(db, projectId, batchId)
+  const item = getItemOrThrow(db, batchId, itemId)
+  assertItemEditable(item)
+  if (item.fileRole !== 'JPEG' || item.isQrSlate) {
+    throw new Error('Confirm the JPEG portrait, not a RAW file or QR slate.')
+  }
+  if (item.status === 'group_photo') {
+    throw new Error('Unmark this group photo before confirming an individual portrait.')
+  }
+  if (item.status !== 'needs_review' || item.portraitConfirmed) {
+    throw new Error('This image is not waiting for portrait confirmation.')
+  }
+  if (item.studentId === null) {
+    throw new Error('Assign this image to a student before confirming it as a portrait.')
+  }
+  validateStudentInProject(db, projectId, item.studentId)
+  if (!existsFile(item.stagedPath)) {
+    throw new Error('The staged source file is unavailable; rescan the camera card.')
+  }
+
+  const rows = db.select().from(batchQrImportItemsTable)
+    .where(eq(batchQrImportItemsTable.batchId, batchId))
+    .all()
+  const paired = [item, ...pairRows(rows, item)].filter((row) =>
+    row.status !== 'imported'
+    && row.status !== 'skipped'
+    && row.status !== 'duplicate'
+    && row.status !== 'group_photo',
+  )
+  const timestamp = now()
+  db.transaction((tx) => {
+    for (const row of paired) {
+      const sourceExists = existsFile(row.stagedPath)
+      tx.update(batchQrImportItemsTable).set({
+        status: sourceExists ? 'ready' : 'failed',
+        portraitConfirmed: sourceExists,
+        reason: sourceExists
+          ? 'Photographer confirmed this is an individual student portrait.'
+          : 'The staged source file is unavailable; rescan the camera card.',
+        manualOverride: true,
+        updatedAt: timestamp,
+      }).where(eq(batchQrImportItemsTable.id, row.id)).run()
+      tx.insert(batchQrImportEventsTable).values({
+        batchId,
+        itemId: row.id,
+        eventType: sourceExists ? 'individual_portrait_confirmed' : 'portrait_confirmation_source_missing',
+        sourceFileName: row.fileName,
+        newStudentId: item.studentId,
+        details: sourceExists ? undefined : 'The photographer confirmed the JPEG, but this paired source file is unavailable.',
+        createdAt: timestamp,
+      }).run()
+    }
+  })
+  updateBatchTimestamp(db, batchId)
+  return loadBatch(db, projectId, batchId)
+}
+
+function setGroupPhoto(
+  db: DesktopDb,
+  projectId: number,
+  batchId: string,
+  itemId: number,
+  isGroupPhoto: boolean,
+): BatchQrImportBatch {
+  projectForImport(db, projectId)
+  getReviewableBatch(db, projectId, batchId)
+  const item = getItemOrThrow(db, batchId, itemId)
+  assertItemEditable(item)
+  if (item.fileRole !== 'JPEG' || item.isQrSlate) {
+    throw new Error('Mark the JPEG image as a group photo, not a RAW file or QR slate.')
+  }
+  if (!isGroupPhoto && item.status !== 'group_photo') {
+    throw new Error('This image is not marked as a group photo.')
+  }
+
+  const rows = db.select().from(batchQrImportItemsTable)
+    .where(eq(batchQrImportItemsTable.batchId, batchId))
+    .all()
+  const paired = [item, ...pairRows(rows, item)].filter((row) =>
+    row.status !== 'imported'
+    && row.status !== 'skipped'
+    && row.status !== 'duplicate',
+  )
+  const timestamp = now()
+  db.transaction((tx) => {
+    for (const row of paired) {
+      tx.update(batchQrImportItemsTable).set({
+        status: isGroupPhoto ? 'group_photo' : 'needs_review',
+        studentId: null,
+        portraitConfirmed: false,
+        manualOverride: true,
+        reason: isGroupPhoto
+          ? 'Marked as a group photo; held out of student portraits.'
+          : 'Group mark removed. Assign a student and confirm only if this is an individual portrait.',
+        updatedAt: timestamp,
+      }).where(eq(batchQrImportItemsTable.id, row.id)).run()
+      tx.insert(batchQrImportEventsTable).values({
+        batchId,
+        itemId: row.id,
+        eventType: isGroupPhoto ? 'group_photo_marked' : 'group_photo_unmarked',
+        sourceFileName: row.fileName,
+        previousStudentId: row.studentId,
+        details: 'Group photos are not copied into individual student folders.',
+        createdAt: timestamp,
+      }).run()
+    }
+  })
   updateBatchTimestamp(db, batchId)
   return loadBatch(db, projectId, batchId)
 }
@@ -928,6 +1078,9 @@ function setQrSlate(
   getReviewableBatch(db, projectId, batchId)
   const item = getItemOrThrow(db, batchId, itemId)
   assertItemEditable(item)
+  if (item.status === 'group_photo') {
+    throw new Error('Remove the group-photo mark before changing QR slate status.')
+  }
   if (isQrSlate && item.fileRole === 'RAW') {
     throw new Error('A RAW file cannot be a QR slate; mark its JPEG companion instead.')
   }
@@ -950,6 +1103,7 @@ function setQrSlate(
         detectedStudentId: row.fileRole === 'RAW' ? verifiedStudentId : row.detectedStudentId,
         studentId: null,
         status: isQrSlate ? 'qr_slate' : 'needs_review',
+        portraitConfirmed: false,
         manualOverride: true,
         reason: isQrSlate
           ? 'Marked as a QR slate by the photographer.'
@@ -983,9 +1137,10 @@ function setQrSlate(
           && verifiedStudentId !== null
         tx.update(batchQrImportItemsTable).set({
           studentId: canTrustMarker ? verifiedStudentId : null,
-          status: canTrustMarker && existsFile(row.stagedPath) ? 'ready' : 'needs_review',
+          status: 'needs_review',
+          portraitConfirmed: false,
           reason: canTrustMarker
-            ? null
+            ? 'Confirm this is an individual portrait or mark it as a group photo.'
             : 'This sequence follows an uncertain or removed QR slate; confirm the student.',
           updatedAt: timestamp,
         }).where(eq(batchQrImportItemsTable.id, row.id)).run()
@@ -1019,6 +1174,7 @@ async function skipItem(
       tx.update(batchQrImportItemsTable).set({
         status: 'skipped',
         studentId: null,
+        portraitConfirmed: false,
         reason: 'Skipped by the photographer.',
         updatedAt: timestamp,
       }).where(eq(batchQrImportItemsTable.id, row.id)).run()
@@ -1114,7 +1270,7 @@ async function commitReadyPhotos(
   batchId: string,
 ): Promise<BatchQrImportCommitResult> {
   const db = getDb()
-  projectForImport(db, projectId)
+  const project = projectForImport(db, projectId)
   const batch = getBatchOrThrow(db, projectId, batchId)
   if (batch.status === 'importing') throw new Error('This batch is already importing.')
   const items = db.select().from(batchQrImportItemsTable)
@@ -1122,11 +1278,15 @@ async function commitReadyPhotos(
     .all()
     .sort((a, b) => a.fileOrder - b.fileOrder)
   const ready = items.filter((item) =>
-    item.status === 'ready' && !item.isQrSlate && item.studentId !== null,
+    item.status === 'ready'
+    && item.portraitConfirmed
+    && !item.isQrSlate
+    && item.studentId !== null,
   )
   const archives = items.filter(isConfirmedQrSlateForArchive)
-  if (!ready.length && !archives.length) {
-    throw new Error('There are no ready photos or QR slates to commit.')
+  const groupPhotos = items.filter((item) => item.status === 'group_photo')
+  if (!ready.length && !archives.length && !groupPhotos.length) {
+    throw new Error('There are no confirmed portraits, QR slates, or group-photo holds to commit.')
   }
 
   const photoSystem = getPhotoSystemLayout(app.getPath('home'), dirname(getPhotosDir()))
@@ -1320,11 +1480,14 @@ async function commitReadyPhotos(
   result.skipped = finalRows.filter((item) => item.status === 'skipped').length
   result.duplicates = finalRows.filter((item) => item.status === 'duplicate').length
   result.needsReview = finalRows.filter((item) =>
-    item.status === 'needs_review' || item.status === 'failed' || item.status === 'ready',
+    item.status === 'needs_review'
+    || item.status === 'failed'
+    || (item.status === 'ready' && !item.portraitConfirmed),
   ).length
   const settled = finalRows.every((item) =>
     item.status === 'imported'
     || item.status === 'qr_slate'
+    || item.status === 'group_photo'
     || item.status === 'skipped'
     || item.status === 'duplicate',
   )
@@ -1387,6 +1550,27 @@ export function registerBatchQrImportHandlers(): void {
       assertProjectId(args?.projectId)
       assertBatchId(args?.batchId)
       return assignItem(getDb(), args.projectId, args.batchId, args.itemId, args.studentId)
+    },
+  )
+
+  ipcMain.handle(
+    'batchQrImport:confirmPortrait',
+    (_event, args: { projectId: number; batchId: string; itemId: number }) => {
+      assertProjectId(args?.projectId)
+      assertBatchId(args?.batchId)
+      return confirmPortrait(getDb(), args.projectId, args.batchId, args.itemId)
+    },
+  )
+
+  ipcMain.handle(
+    'batchQrImport:setGroupPhoto',
+    (_event, args: { projectId: number; batchId: string; itemId: number; isGroupPhoto: boolean }) => {
+      assertProjectId(args?.projectId)
+      assertBatchId(args?.batchId)
+      if (typeof args?.isGroupPhoto !== 'boolean') {
+        throw new Error('Choose whether this is a group photo.')
+      }
+      return setGroupPhoto(getDb(), args.projectId, args.batchId, args.itemId, args.isGroupPhoto)
     },
   )
 

@@ -12,7 +12,7 @@
     "test:naming": "node --experimental-strip-types --test test/photo-file-naming.test.ts",
     "test:qr-marker": "node --experimental-strip-types --test test/qr-marker.test.ts",
     "test:qr": "node --experimental-strip-types --test test/qr-reader.test.ts",
-    "test:batch-qr-import": "node --experimental-strip-types --test test/batch-qr-import-planner.test.ts test/qr-reader.test.ts",
+    "test:batch-qr-import": "node --experimental-strip-types --test test/batch-qr-import-planner.test.ts test/qr-reader.test.ts && node --experimental-loader ./test/batch-qr-import-loader.mjs --experimental-strip-types --test test/batch-qr-import.integration.test.mjs",
     "test:sequence": "node --experimental-strip-types --test test/photo-sequence.test.ts",
     "test:wireless-assignment": "node --experimental-strip-types --test test/wireless-assignment-safety.test.ts",
     "test:wireless-selection": "node --experimental-strip-types --test test/wireless-selection-assignment.test.ts",

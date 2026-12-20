@@ -174,8 +174,8 @@ function reviewForActive(active: ActiveSequence | null): {
   return {
     sequenceId: active.id,
     studentId: active.studentId,
-    status: 'ready',
-    reason: null,
+    status: 'needs_review',
+    reason: 'Confirm this is an individual portrait or mark it as a group photo.',
   }
 }
 
@@ -296,9 +296,8 @@ export function planBatchQrImport(
         plan.status = 'needs_review'
         plan.reason = `${plan.reason ? `${plan.reason} ` : ''}Capture time is missing; confirm the filename order.`
       }
-      if (cameraNeedsReview && plan.status === 'ready') {
-        plan.status = 'needs_review'
-        plan.reason = 'Some capture times are missing; confirm this camera card’s filename sequence.'
+      if (cameraNeedsReview && plan.status === 'needs_review' && plan.studentId !== null) {
+        plan.reason = `${plan.reason ? `${plan.reason} ` : ''}Some capture times are missing; confirm this camera card’s filename sequence.`
       }
 
       planByPath.set(candidate.filePath, plan)

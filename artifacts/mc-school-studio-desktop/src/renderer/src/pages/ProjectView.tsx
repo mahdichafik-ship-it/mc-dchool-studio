@@ -2571,16 +2571,19 @@ export function ProjectView({
         onSelectBatch={(batchId) => void batchQrImport.selectBatch(batchId)}
         onAssignItem={batchQrImport.assignItem}
         onAssignSequence={batchQrImport.assignSequence}
+        onConfirmPortrait={batchQrImport.confirmPortrait}
+        onSetGroupPhoto={batchQrImport.setGroupPhoto}
         onSetQrSlate={batchQrImport.setQrSlate}
         onSplitBefore={batchQrImport.splitBefore}
         onMergeSequences={batchQrImport.mergeSequences}
         onSkipItem={batchQrImport.skipItem}
         onCommit={async () => {
+          const groupPhotosHeld = batchQrImport.selectedBatch?.groupPhotoCount ?? 0
           const result = await batchQrImport.commit()
           addToast({
             type: result.errors > 0 ? 'error' : result.needsReview > 0 ? 'info' : 'success',
             title: result.errors > 0 ? 'Some photos need attention' : 'Camera-card import updated',
-            description: `${result.imported} imported · ${result.duplicates} duplicates · ${result.skipped} skipped · ${result.needsReview} still in review`,
+            description: `${result.imported} imported · ${result.duplicates} duplicates · ${result.skipped} skipped · ${result.needsReview} still in review · ${groupPhotosHeld} group photos held out of student folders`,
           })
         }}
       />

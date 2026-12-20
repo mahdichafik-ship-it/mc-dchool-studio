@@ -279,6 +279,7 @@ export const batchQrImportItemsTable = sqliteTable('batch_qr_import_items', {
     .references(() => studentsTable.id, { onDelete: 'set null' }),
   status: text('status').$type<BatchQrImportItemStatus>().notNull().default('needs_review'),
   reason: text('reason'),
+  portraitConfirmed: integer('portrait_confirmed', { mode: 'boolean' }).notNull().default(false),
   isQrSlate: integer('is_qr_slate', { mode: 'boolean' }).notNull().default(false),
   manualOverride: integer('manual_override', { mode: 'boolean' }).notNull().default(false),
   importedPhotoId: integer('imported_photo_id')

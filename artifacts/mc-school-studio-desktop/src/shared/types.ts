@@ -40,6 +40,7 @@ export type BatchQrImportStatus =
 export type BatchQrImportItemStatus =
   | 'ready'
   | 'needs_review'
+  | 'group_photo'
   | 'qr_slate'
   | 'duplicate'
   | 'skipped'
@@ -60,6 +61,7 @@ export interface BatchQrImportItem {
   status: BatchQrImportItemStatus
   qrStatus: BatchQrImportQrStatus
   reason: string | null
+  portraitConfirmed: boolean
   studentId: number | null
   studentName: string | null
   suggestedStudentId: number | null
@@ -89,6 +91,7 @@ export interface BatchQrImportBatch {
   processedFiles: number
   readyCount: number
   needsReviewCount: number
+  groupPhotoCount: number
   duplicateCount: number
   importedCount: number
   createdAt: string
@@ -105,6 +108,7 @@ export interface BatchQrImportBatchSummary {
   totalFiles: number
   processedFiles: number
   needsReviewCount: number
+  groupPhotoCount: number
   importedCount: number
   createdAt: string
   updatedAt: string

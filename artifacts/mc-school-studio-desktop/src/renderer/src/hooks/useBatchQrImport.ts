@@ -173,6 +173,15 @@ export function useBatchQrImport({
       sequenceId,
       studentId,
     }),
+    confirmPortrait: (itemId: number) => updateBatch('batchQrImport:confirmPortrait', {
+      batchId: selectedBatch?.id,
+      itemId,
+    }),
+    setGroupPhoto: (itemId: number, isGroupPhoto: boolean) => updateBatch('batchQrImport:setGroupPhoto', {
+      batchId: selectedBatch?.id,
+      itemId,
+      isGroupPhoto,
+    }),
     setQrSlate: (itemId: number, isQrSlate: boolean) => updateBatch('batchQrImport:setQrSlate', {
       batchId: selectedBatch?.id,
       itemId,

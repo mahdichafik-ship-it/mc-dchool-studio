@@ -457,6 +457,15 @@ function spawnPackagedApp() {
   return child
 }
 
+async function reloadRenderer(client) {
+  // A reload request can return while the previous roster is still clickable.
+  const previous = await client.evaluate('performance.timeOrigin')
+  await client.send('Page.reload')
+  await waitFor('new renderer document', () => client.evaluate(
+    `performance.timeOrigin !== ${previous} && document.readyState === 'complete'`,
+  ))
+}
+
 async function dropFilesOnStudent(client, studentId, files) {
   // Roster hydration and auto-scroll can move rows after the first DOM match.
   const point = await waitFor(`visible drop target for student ${studentId}`, () => client.evaluate(`(async () => {
@@ -746,7 +755,7 @@ try {
   assert.equal(legacyReview.captures[0].legacyPhoto.filePath, legacyPhotoPath)
   assert.equal(legacyReview.captures[0].files[0].storedPath, legacyPhotoPath)
   assert.equal(existsSync(legacyPhotoPath), true, 'upgrade must not move or delete the legacy portrait')
-  await cdp.evaluate('location.reload()')
+  await reloadRenderer(cdp)
   await waitFor('legacy project card for cold-cache preview', () => cdp.evaluate(
     `Boolean(document.querySelector('[data-project-card="${legacyProject.id}"]'))`,
   ))
@@ -797,7 +806,7 @@ try {
   // Exercise the secure preload bridge with actual native file drops. Both
   // students receive the same camera basename, so cross-student pairing would
   // be visible as missing or mixed review captures after restart.
-  await cdp.evaluate('location.reload()')
+  await reloadRenderer(cdp)
   await waitFor('pulled project card after renderer auth refresh', () => cdp.evaluate(
     `Boolean(document.querySelector('[data-project-card="${localProjectId}"]'))`,
   ))

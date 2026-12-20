@@ -2,15 +2,22 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { accessSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
 
 const appPath = process.env.APP_BUNDLE_PATH
+const executable = process.env.APP_EXECUTABLE_PATH
 const expectedArch = process.env.EXPECTED_ARCH
 assert.equal(process.platform, 'darwin', 'Packaged macOS smoke must run on macOS.')
 assert.ok(appPath, 'APP_BUNDLE_PATH must point to a packaged app.')
+assert.ok(executable, 'APP_EXECUTABLE_PATH must point to the executable in the app bundle.')
 assert.ok(expectedArch === 'x64' || expectedArch === 'arm64', 'EXPECTED_ARCH must be x64 or arm64.')
 
-const executable = join(appPath, 'Contents', 'MacOS', 'MC School Studio')
+const macOSDirectory = join(appPath, 'Contents', 'MacOS')
+const executableRelativePath = relative(macOSDirectory, executable)
+assert.ok(
+  executableRelativePath && !executableRelativePath.startsWith(`..${sep}`) && executableRelativePath !== '..',
+  'APP_EXECUTABLE_PATH must be inside the app bundle.',
+)
 accessSync(executable)
 const userDataDir = mkdtempSync(join(tmpdir(), 'volume-capture-qr-smoke-'))
 let child

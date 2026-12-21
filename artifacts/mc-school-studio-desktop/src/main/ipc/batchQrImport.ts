@@ -1368,7 +1368,6 @@ async function commitReadyPhotos(
         const outcome = await processWatchedPhoto(projectId, item.stagedPath, {
           store,
           photosDir: getPhotosDir(),
-          projectJpegOriginalsDir: projectStorage.jpegOriginals,
           readQr: async () => null,
           targetStudentId: student.id,
           capturedAt,

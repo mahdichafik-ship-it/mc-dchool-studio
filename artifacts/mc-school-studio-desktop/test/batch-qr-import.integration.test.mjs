@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { eq } from 'drizzle-orm'
-import { mkdtemp, mkdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -291,6 +291,20 @@ test('fake card import keeps uncertain files safe and commits only reviewed port
       photos.map(async (photo) => (await stat(photo.filePath)).isFile()),
     )
     assert.ok(managedFilesExist.every(Boolean), 'imported originals exist in managed student storage')
+    const jpegOriginalsDirectory = join(
+      process.env.MC_SCHOOL_STUDIO_TEST_HOME_DIR,
+      'MC School Studio',
+      'Jobs',
+      `Synthetic QA School-${project.id}`,
+      'Images',
+      'JPEG',
+      'Originals',
+    )
+    assert.deepEqual(
+      await readdir(jpegOriginalsDirectory),
+      [],
+      'confirmed student JPEGs are not duplicated in project-level Originals',
+    )
 
     const secondScan = await invoke('batchQrImport:scan', { projectId: project.id })
     const secondBatch = await invoke('batchQrImport:get', {

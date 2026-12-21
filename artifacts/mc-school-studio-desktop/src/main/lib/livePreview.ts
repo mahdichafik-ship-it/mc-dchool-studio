@@ -146,11 +146,6 @@ async function generateLivePreviewFromSource(
       inputBuffer = Buffer.from(sourceBuffer ?? await readFile(sourcePath))
     }
 
-    const sourceAssessment = await assessImageContent(inputBuffer)
-    if (!sourceAssessment.usable) {
-      throw new Error(`Source image is not usable (${sourceAssessment.reason ?? 'uniform frame'})`)
-    }
-
     const previewBytes = await sharp(inputBuffer, { failOn: 'warning' })
       .rotate()
       .resize({
@@ -159,7 +154,7 @@ async function generateLivePreviewFromSource(
         fit: 'inside',
         withoutEnlargement: true,
       })
-      .jpeg({ quality: LIVE_PREVIEW_QUALITY, mozjpeg: true })
+      .jpeg({ quality: LIVE_PREVIEW_QUALITY })
       .toBuffer()
     await writeFile(destinationPath, previewBytes)
 

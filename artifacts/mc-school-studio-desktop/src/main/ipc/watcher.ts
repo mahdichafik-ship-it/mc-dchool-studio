@@ -2349,7 +2349,6 @@ async function handleNewPhoto(
     const result = await processWatchedPhoto(projectId, capture.filePath, {
       store: createCaptureStore(db, capture),
       photosDir: getPhotosDir(),
-      projectJpegOriginalsDir: getProjectStorage(projectId, project).jpegOriginals,
       readQr: async () => null,
       sourceBuffer: capture.sourceBuffer,
       targetStudentId: manualStudentId,
@@ -2384,7 +2383,6 @@ async function handleNewPhoto(
     const result = await processWatchedPhoto(projectId, capture.filePath, {
       store: createCaptureStore(db, capture),
       photosDir: getPhotosDir(),
-      projectJpegOriginalsDir: getProjectStorage(projectId, project).jpegOriginals,
       readQr: async () => null,
       sourceBuffer: capture.sourceBuffer,
       targetStudentId,
@@ -2429,7 +2427,6 @@ async function handleNewPhoto(
       const result = await processWatchedPhoto(projectId, capture.filePath, {
         store: createCaptureStore(db, capture),
         photosDir: getPhotosDir(),
-        projectJpegOriginalsDir: getProjectStorage(projectId, project).jpegOriginals,
         readQr: async () => null,
         sourceBuffer: capture.sourceBuffer,
         capturedAt: new Date(capture.capturedAtMs).toISOString(),

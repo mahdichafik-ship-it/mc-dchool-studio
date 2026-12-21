@@ -64,7 +64,6 @@ export interface WatchedPhotoQrResult {
 export interface WatchedPhotoProcessorOptions {
   store: WatchedPhotoStore
   photosDir: string
-  projectJpegOriginalsDir?: string
   readQr: (filePath: string, sourceBuffer?: Buffer) => Promise<WatchedPhotoQrResult | null>
   sourceBuffer?: Buffer
   targetStudentId?: number | null
@@ -155,7 +154,6 @@ interface MatchedPhotoPersistenceContext {
   fileName: string
   capturedAt: string
   sourceBuffer?: Buffer
-  projectJpegOriginalsDir?: string
 }
 
 export async function persistMatchedPhoto(
@@ -174,11 +172,7 @@ export async function persistMatchedPhoto(
     ),
   )
   const destDir = join(photosDir, projectFolder, classFolder, studentFolder)
-  const destinationDirs = [
-    destDir,
-    ...(context.projectJpegOriginalsDir ? [context.projectJpegOriginalsDir] : []),
-  ]
-  const outputFileName = nextAvailableFileName(destinationDirs, context.fileName)
+  const outputFileName = nextAvailableFileName([destDir], context.fileName)
   await mkdir(destDir, { recursive: true })
   const destPath = join(destDir, outputFileName)
   markImagePipeline(diagnosticId, 'file move started', `destination=${destPath} mode=async-copy`)
@@ -188,20 +182,6 @@ export async function persistMatchedPhoto(
     await writeFile(destPath, Buffer.from(context.sourceBuffer))
   } else {
     await copyFile(context.filePath, destPath)
-  }
-  if (context.projectJpegOriginalsDir) {
-    const projectOriginalPath = join(context.projectJpegOriginalsDir, outputFileName)
-    await mkdir(context.projectJpegOriginalsDir, { recursive: true })
-    if (context.sourceBuffer) {
-      await writeFile(projectOriginalPath, Buffer.from(context.sourceBuffer))
-    } else {
-      await copyFile(context.filePath, projectOriginalPath)
-    }
-    markImagePipeline(
-      diagnosticId,
-      'project original copy complete',
-      `destination=${projectOriginalPath} mode=async-copy`,
-    )
   }
   markImagePipeline(diagnosticId, 'file move complete', `destination=${destPath} mode=async-copy`)
 
@@ -231,7 +211,6 @@ export async function processWatchedPhoto(
   {
     store,
     photosDir,
-    projectJpegOriginalsDir,
     readQr,
     sourceBuffer,
     targetStudentId = null,
@@ -317,7 +296,6 @@ export async function processWatchedPhoto(
     fileName: destinationFileName,
     capturedAt: effectiveCapturedAt,
     sourceBuffer,
-    projectJpegOriginalsDir,
   }
   if (deferPersistence) {
     return {

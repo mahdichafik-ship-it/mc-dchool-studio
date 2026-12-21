@@ -117,7 +117,6 @@ function createFixture(fileName: string) {
     root,
     sourcePath,
     photosDir: join(root, 'organized'),
-    projectJpegOriginalsDir: join(root, 'job', 'Images', 'JPEG', 'Originals'),
   }
 }
 
@@ -125,7 +124,7 @@ function cleanup(root: string) {
   rmSync(root, { recursive: true, force: true })
 }
 
-test('copies a Smart Shooter JPEG to project/class/student folders and keeps the source', async () => {
+test('stores one full-resolution student copy and keeps the dropped source untouched', async () => {
   const fixture = createFixture('Smith_John_class_school-001234.jpg')
   const { store, photos } = createStore()
 
@@ -133,7 +132,6 @@ test('copies a Smart Shooter JPEG to project/class/student folders and keeps the
     const result = await processWatchedPhoto(1, fixture.sourcePath, {
       store,
       photosDir: fixture.photosDir,
-      projectJpegOriginalsDir: fixture.projectJpegOriginalsDir,
       readQr: async () => {
         throw new Error('filename match should not need QR fallback')
       },
@@ -153,10 +151,8 @@ test('copies a Smart Shooter JPEG to project/class/student folders and keeps the
     assert.equal(existsSync(destination), true)
     assert.deepEqual(readFileSync(destination), jpegBytes)
     assert.equal(
-      readFileSync(
-        join(fixture.projectJpegOriginalsDir, 'John_Smith_001234.jpg'),
-      ).equals(jpegBytes),
-      true,
+      existsSync(join(fixture.root, 'job', 'Images', 'JPEG', 'Originals', 'John_Smith_001234.jpg')),
+      false,
     )
     assert.equal(existsSync(fixture.sourcePath), true)
     assert.deepEqual(readFileSync(fixture.sourcePath), jpegBytes)

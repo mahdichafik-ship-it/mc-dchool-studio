@@ -1,3 +1,5 @@
+import { getPersonPhotoFolder } from '../lib/projectPhotoStorage'
+import { formatUnifiedStudentPhotoName } from '../lib/photoFileNaming'
 import { BrowserWindow, app, dialog, ipcMain } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
@@ -1290,7 +1292,7 @@ async function commitReadyPhotos(
   }
 
   const photoSystem = getPhotoSystemLayout(app.getPath('home'), dirname(getPhotosDir()))
-  const projectStorage = ensureProjectStorageLayout(
+  const projectStorage = project.photoStoragePolicyVersion === 2 ? null : ensureProjectStorageLayout(
     getProjectStorageLayout(photoSystem, projectId, project.schoolName),
   )
   const result: BatchQrImportCommitResult = {
@@ -1400,14 +1402,22 @@ async function commitReadyPhotos(
           details: `photoId=${outcome.photo.id}`,
         })
       } else {
-        const rawPath = join(projectStorage.rawOriginals, nextAvailableRawName(projectStorage.rawOriginals, item.fileName))
+        const folder = projectStorage?.rawOriginals ?? getPersonPhotoFolder(
+          getPhotosDir(), project,
+          db.select().from(classesTable).where(eq(classesTable.id, student.classId)).get()?.className ?? 'Unassigned Class', student,
+        )
+        await mkdir(folder, { recursive: true })
+        const name = projectStorage ? item.fileName : formatUnifiedStudentPhotoName(
+          student.firstName, student.lastName, student.generatedStudentId, item.fileName,
+        )
+        const rawPath = join(folder, nextAvailableRawName(folder, name))
         await copyFile(item.stagedPath, rawPath, fsConstants.COPYFILE_EXCL)
         let rawResult: ReturnType<typeof recordRawCapture>
         try {
           rawResult = recordRawCapture(db, {
             projectId,
-            studentId: null,
-            classId: null,
+            studentId: projectStorage ? null : student.id,
+            classId: projectStorage ? null : student.classId,
             pairingStudentId: student.id,
             filePath: item.sourcePath,
             storedPath: rawPath,

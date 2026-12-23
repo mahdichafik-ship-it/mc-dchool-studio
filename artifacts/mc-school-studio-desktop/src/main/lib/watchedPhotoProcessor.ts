@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import { copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, join, parse } from 'node:path'
 import { and, eq } from 'drizzle-orm'
@@ -8,9 +8,11 @@ import {
   extractStudentReference,
   formatStudentFolderName,
   formatStudentPhotoName,
+  formatUnifiedStudentPhotoName,
 } from './photoFileNaming.ts'
 import { mirrorPhotoAsCapture } from './captureRepository.ts'
 import { markImagePipeline } from './imagePipelineDiagnostics.ts'
+import { getPersonPhotoFolder, getUnassignedPhotoFolder } from './projectPhotoStorage.ts'
 
 type DesktopDb = ReturnType<typeof getDb>
 type ProjectRow = typeof projectsTable.$inferSelect
@@ -122,26 +124,39 @@ function nextAvailableFileName(destinationDirs: string[], fileName: string): str
   return candidate
 }
 
-function saveUnmatchedPhoto(
+async function saveUnmatchedPhoto(
   store: WatchedPhotoStore,
-  projectId: number,
+  project: ProjectRow,
+  photosDir: string,
   filePath: string,
   fileName: string,
+  capturedAt: string,
   reason: string,
-): WatchedPhotoResult {
+  sourceBuffer?: Buffer,
+): Promise<WatchedPhotoResult> {
+  let storedPath = filePath
+  let storedFileName = fileName
+  if (project.photoStoragePolicyVersion === 2) {
+    const destinationDir = getUnassignedPhotoFolder(photosDir, project)
+    storedFileName = nextAvailableFileName([destinationDir], fileName)
+    storedPath = join(destinationDir, storedFileName)
+    await mkdir(destinationDir, { recursive: true })
+    if (sourceBuffer) await writeFile(storedPath, Buffer.from(sourceBuffer), { flag: 'wx' })
+    else await copyFile(filePath, storedPath, constants.COPYFILE_EXCL)
+  }
   store.insertPhoto({
-    projectId,
+    projectId: project.id,
     studentId: null,
-    filePath,
-    fileName,
-    capturedAt: now(),
+    filePath: storedPath,
+    fileName: storedFileName,
+    capturedAt,
     isMatched: false,
   })
 
   return {
     kind: 'unmatched',
-    filePath,
-    fileName,
+    filePath: storedPath,
+    fileName: storedFileName,
     reason,
   }
 }
@@ -162,16 +177,25 @@ export async function persistMatchedPhoto(
   context: MatchedPhotoPersistenceContext,
   diagnosticId?: string,
 ): Promise<PhotoRow> {
-  const projectFolder = safeFolderName(context.project.schoolName)
-  const classFolder = safeFolderName(context.classRow?.className ?? 'Unassigned Class')
-  const studentFolder = safeFolderName(
-    formatStudentFolderName(
-      context.student.firstName,
-      context.student.lastName,
-      context.student.generatedStudentId,
-    ),
-  )
-  const destDir = join(photosDir, projectFolder, classFolder, studentFolder)
+  const destDir = context.project.photoStoragePolicyVersion === 2
+    ? getPersonPhotoFolder(
+      photosDir,
+      context.project,
+      context.classRow?.className ?? 'Unassigned Class',
+      context.student,
+    )
+    : join(
+      photosDir,
+      safeFolderName(context.project.schoolName),
+      safeFolderName(context.classRow?.className ?? 'Unassigned Class'),
+      safeFolderName(
+        formatStudentFolderName(
+          context.student.firstName,
+          context.student.lastName,
+          context.student.generatedStudentId,
+        ),
+      ),
+    )
   const outputFileName = nextAvailableFileName([destDir], context.fileName)
   await mkdir(destDir, { recursive: true })
   const destPath = join(destDir, outputFileName)
@@ -179,9 +203,9 @@ export async function persistMatchedPhoto(
   if (context.sourceBuffer) {
     // Persist the same snapshot that was decoded for validation/preview. The
     // camera path may already have been replaced by the time persistence runs.
-    await writeFile(destPath, Buffer.from(context.sourceBuffer))
+    await writeFile(destPath, Buffer.from(context.sourceBuffer), { flag: 'wx' })
   } else {
-    await copyFile(context.filePath, destPath)
+    await copyFile(context.filePath, destPath, constants.COPYFILE_EXCL)
   }
   markImagePipeline(diagnosticId, 'file move complete', `destination=${destPath} mode=async-copy`)
 
@@ -239,7 +263,10 @@ export async function processWatchedPhoto(
     : filenameReference ?? qrResult?.studentId
 
   if (!reference && targetStudentId === null) {
-    return saveUnmatchedPhoto(store, projectId, filePath, fileName, 'No QR code detected')
+    return saveUnmatchedPhoto(
+      store, project, photosDir, filePath, fileName, capturedAt ?? now(),
+      'No QR code detected', sourceBuffer,
+    )
   }
 
   // The ID lookup is scoped to this project so an ID from another project
@@ -259,22 +286,29 @@ export async function processWatchedPhoto(
   if (!student) {
     return saveUnmatchedPhoto(
       store,
-      projectId,
+      project,
+      photosDir,
       filePath,
       fileName,
+      capturedAt ?? now(),
       reference
         ? `Student ID "${reference}" not found in this project`
         : `Selected student "${targetStudentId}" was not found in this project`,
+      sourceBuffer,
     )
   }
 
   const effectiveCapturedAt = capturedAt ?? now()
-  const destinationFileName = formatStudentPhotoName(
-    student.firstName,
-    student.lastName,
-    student.generatedStudentId,
-    fileName,
-  )
+  const destinationFileName = project.photoStoragePolicyVersion === 2
+    ? formatUnifiedStudentPhotoName(
+      student.firstName, student.lastName, student.generatedStudentId, fileName,
+    )
+    : formatStudentPhotoName(
+      student.firstName,
+      student.lastName,
+      student.generatedStudentId,
+      fileName,
+    )
   markImagePipeline(
     diagnosticId,
     'student assigned',

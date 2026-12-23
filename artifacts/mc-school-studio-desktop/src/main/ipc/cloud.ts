@@ -20,6 +20,7 @@ import {
 import { WorkBarrier } from '../lib/workBarrier'
 import { serializeDefaultGroupRosterSnapshot } from '../lib/groupRoster'
 import { normalizeProjectType } from '../../shared/types'
+import { shouldUseUnifiedPhotoStorage } from '../lib/projectPhotoStorage'
 
 function now() {
   return new Date().toISOString()
@@ -29,6 +30,7 @@ export interface CloudProject {
   id: number
   projectType: 'school' | 'corporate'
   schoolName: string
+  createdAt?: string
   photoDate: string | null
   address: string | null
   contactName: string | null
@@ -121,7 +123,8 @@ export function registerCloudHandlers() {
 
         const bundle = await res.json() as {
           project: {
-            id: number; projectType?: unknown; schoolName: string; photoDate?: string; address?: string
+            id: number; projectType?: unknown; schoolName: string; createdAt?: string
+            photoDate?: string; address?: string
             contactName?: string; contactEmail?: string; contactPhone?: string; notes?: string
           }
           classes: { id: number; className: string }[]
@@ -164,12 +167,15 @@ export function registerCloudHandlers() {
             cloudId: p.id,
             projectType,
             schoolName: p.schoolName,
+            photoStoragePolicyVersion: existingProject?.photoStoragePolicyVersion
+              ?? (shouldUseUnifiedPhotoStorage(p.createdAt) ? 2 : 1),
             photoDate: p.photoDate ?? null,
             address: p.address ?? null,
             contactName: p.contactName ?? null,
             contactEmail: p.contactEmail ?? null,
             contactPhone: p.contactPhone ?? null,
             notes: p.notes ?? null,
+            createdAt: p.createdAt ?? existingProject?.createdAt ?? now(),
             updatedAt: now(),
           }
           const localProject = existingProject

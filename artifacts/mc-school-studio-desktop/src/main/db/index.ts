@@ -11,6 +11,7 @@ import {
   ensureCaptureTables,
   ensureLegacyColumns,
   ensureStudentIdentityConstraint,
+  recoverManagedPhotoMoveJournals,
 } from './migrations'
 import { ensurePhotoSystemLayout, getPhotoSystemLayout } from '../lib/storageLayout'
 
@@ -143,6 +144,7 @@ function initializeSchema(sqlite: Database.Database) {
   ensureStudentIdentityConstraint(sqlite)
   ensureCaptureTables(sqlite)
   ensureBatchQrImportTables(sqlite)
+  recoverManagedPhotoMoveJournals(sqlite, getPhotosDir())
   ensurePhotoSystemLayout(getPhotoSystemLayout(app.getPath('home')))
 
   sqlite.exec(`

@@ -4077,7 +4077,7 @@ function captureFormatLabel(framing: Pick<CaptureFraming, 'aspectRatio'>): strin
   return labels[framing.aspectRatio]
 }
 function useCapturePreviewSource(capture: CaptureReview | null): string | undefined {
-  const jpegFile = capture?.files.find((file) => file.fileRole === 'JPEG')
+  const jpegFile = capture?.files.find((file) => file.fileRole === 'JPEG') ?? capture?.files[0]
   const immediateSource = capture?.legacyPhoto?.previewUrl
     ?? jpegFile?.previewUrl
     ?? capture?.thumbnailData
@@ -4326,7 +4326,7 @@ function CaptureFilmstrip({
         {captures.map((capture) => {
           const isCurrent = selectedCaptureId === capture.id
            const isNewest = capture.id === latestCaptureId
-           const jpegFile = capture.files.find((file) => file.fileRole === 'JPEG')
+           const jpegFile = capture.files.find((file) => file.fileRole === 'JPEG') ?? capture.files[0]
            const source = capture.legacyPhoto?.previewUrl ?? jpegFile?.previewUrl
            const filePath = jpegFile?.storedPath ?? capture.legacyPhoto?.filePath
            const fallback = capture.thumbnailData ?? capture.legacyPhoto?.thumbnailData
@@ -4772,7 +4772,7 @@ function GroupDetail({
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
                 {activeCapture && (() => {
                   const overallUploadState = captureUploadState(activeCapture)
-                  const jpegFile = activeCapture.files.find((file) => file.fileRole === 'JPEG')
+                  const jpegFile = activeCapture.files.find((file) => file.fileRole === 'JPEG') ?? activeCapture.files[0]
                   return (
                     <div
                       key={activeCapture.id}
@@ -4917,7 +4917,7 @@ function GroupDetail({
                     }}
                   >
                     {groupCaptures.map((capture, index) => {
-                      const jpegFile = capture.files.find((file) => file.fileRole === 'JPEG')
+                      const jpegFile = capture.files.find((file) => file.fileRole === 'JPEG') ?? capture.files[0]
                       const isActive = capture.id === activeCapture?.id
                       const isSelected = selectedCaptureIds.includes(capture.id)
                       return (

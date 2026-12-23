@@ -1,6 +1,6 @@
 import { app, ipcMain, BrowserWindow } from 'electron'
 import chokidar, { FSWatcher } from 'chokidar'
-import { existsSync, mkdirSync } from 'fs'
+import { constants, existsSync, mkdirSync } from 'fs'
 import { copyFile, mkdir, stat as statFile, unlink } from 'fs/promises'
 import { basename, dirname, extname, join, parse, resolve } from 'path'
 import { and, eq } from 'drizzle-orm'
@@ -18,6 +18,7 @@ import {
   wirelessAssignmentEventsTable,
   wirelessAssignmentQueueTable,
   wirelessStudentSelectionEventsTable,
+  settingsTable,
 } from '../db/schema'
 import { getSetting, notifyLiveUploadJobQueued, setSetting } from './upload'
 import {
@@ -25,6 +26,7 @@ import {
   formatGroupPhotoName,
   formatStudentFolderName,
   formatStudentPhotoName,
+  formatUnifiedStudentPhotoName,
 } from '../lib/photoFileNaming'
 import { copyManagedCaptureFile } from '../lib/managedCaptureCopy'
 import { readQrFromImage, type QrResult } from '../lib/qrReader'
@@ -75,6 +77,7 @@ import {
 import {
   hasProcessedCaptureSource,
   hasProcessedQrMarkerSource,
+  findCapturePairAssignment,
   mirrorPhotoAsCapture,
   recordQrMarker,
   recordRawCapture,
@@ -89,6 +92,12 @@ import {
 import { NewestLivePreviewScheduler } from '../lib/livePreviewScheduler'
 import { resolveWatchFolders } from '../lib/watchFolders'
 import { persistRawAtMarkerBoundary } from '../lib/rawMarkerPersistence'
+import {
+  getGroupPhotoFolder,
+  getPersonPhotoFolder,
+  getUnassignedPhotoFolder,
+} from '../lib/projectPhotoStorage'
+import { relocateManagedPhotoFiles, type PhotoPathMap } from '../lib/managedPhotoRelocation'
 import { stopWirelessSpoolForProject, stopWirelessSpoolForShutdown } from './wirelessSpool'
 import {
   decideWirelessPortraitAssignment,
@@ -658,55 +667,106 @@ async function assignWirelessPortrait(
     return
   }
 
-  const destinationDir = join(getPhotosDir(), String(assignment.projectId), student.generatedStudentId)
-  const storedPath = await copyToProjectFolder(photo.filePath, photo.fileName, destinationDir)
   const updatedAt = new Date().toISOString()
-  db.transaction((tx) => {
-    tx.update(photosTable)
-      .set({ studentId: student.id, filePath: storedPath, isMatched: true })
-      .where(eq(photosTable.id, photo.id))
-      .run()
-    if (capture) {
-      tx.update(capturesTable)
+  const classRow = db.select().from(classesTable).where(eq(classesTable.id, student.classId)).get()
+  const destinationDir = project.photoStoragePolicyVersion === 2
+    ? getPersonPhotoFolder(
+      getPhotosDir(), project, classRow?.className ?? 'Unassigned Class', student,
+    )
+    : join(getPhotosDir(), String(assignment.projectId), student.generatedStudentId)
+  const desiredFileNames = new Map<string, string>()
+  if (project.photoStoragePolicyVersion === 2) {
+    for (const file of imageFiles) {
+      desiredFileNames.set(
+        resolve(file.storedPath),
+        formatUnifiedStudentPhotoName(
+          student.firstName, student.lastName, student.generatedStudentId, file.originalFilename,
+        ),
+      )
+    }
+    if (!desiredFileNames.has(resolve(photo.filePath))) {
+      desiredFileNames.set(
+        resolve(photo.filePath),
+        formatUnifiedStudentPhotoName(
+          student.firstName, student.lastName, student.generatedStudentId, photo.fileName,
+        ),
+      )
+    }
+  }
+  const commitAssignment = (pathMap: PhotoPathMap = new Map(), journalKey?: string) => {
+    const storedPath = pathMap.get(resolve(photo.filePath)) ?? photo.filePath
+    db.transaction((tx) => {
+      tx.update(photosTable)
         .set({
           studentId: student.id,
-          classId: student.classId,
-          assignmentLocked: false,
-          pairingStatus: 'jpeg_only',
+          filePath: storedPath,
+          fileName: basename(storedPath),
+          isMatched: true,
+        })
+        .where(eq(photosTable.id, photo.id))
+        .run()
+      if (capture) {
+        tx.update(capturesTable)
+          .set({
+            studentId: student.id,
+            classId: student.classId,
+            assignmentLocked: false,
+            pairingStatus: project.photoStoragePolicyVersion === 2 && imageFiles.some(f => f.fileRole === 'RAW') ? 'complete' : 'jpeg_only',
+            updatedAt,
+          })
+          .where(eq(capturesTable.id, capture.id))
+          .run()
+        for (const file of imageFiles) {
+          tx.update(imageFilesTable)
+            .set({
+              storedPath: project.photoStoragePolicyVersion === 2
+                ? pathMap.get(resolve(file.storedPath)) ?? file.storedPath
+                : storedPath,
+            })
+            .where(eq(imageFilesTable.id, file.id))
+            .run()
+        }
+      }
+      tx.update(wirelessAssignmentQueueTable)
+        .set({
+          state: 'assigned',
+          assignedStudentId: student.id,
+          reason: resolution.mode === 'selection'
+            ? 'Assigned from the saved student-selection interval for this camera.'
+            : 'Assigned from the same camera’s EXIF-ordered QR timeline.',
           updatedAt,
         })
-        .where(eq(capturesTable.id, capture.id))
+        .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
         .run()
-      tx.update(imageFilesTable)
-        .set({ storedPath })
-        .where(eq(imageFilesTable.captureId, capture.id))
-        .run()
-    }
-    tx.update(wirelessAssignmentQueueTable)
-      .set({
-        state: 'assigned',
-        assignedStudentId: student.id,
-        reason: resolution.mode === 'selection'
-          ? 'Assigned from the saved student-selection interval for this camera.'
-          : 'Assigned from the same camera’s EXIF-ordered QR timeline.',
-        updatedAt,
-      })
-      .where(eq(wirelessAssignmentQueueTable.id, assignment.id))
-      .run()
-    tx.insert(wirelessAssignmentEventsTable).values({
-      projectId: assignment.projectId,
-      cameraId: assignment.cameraId,
-      photoId: assignment.photoId,
-      fileName: assignment.fileName,
-      eventType: 'late_qr_resolution',
-      fromStudentId: null,
-      toStudentId: student.id,
-      details: resolution.mode === 'selection'
-        ? `Resolved by selection recorded at ${resolution.evidenceAt}; captured ${new Date(assignment.capturedAtMs!).toISOString()}.`
-        : `Resolved by QR marker received at ${resolution.evidenceAt}; captured ${new Date(assignment.capturedAtMs!).toISOString()}.`,
-      eventAt: updatedAt,
-    }).run()
-  })
+      tx.insert(wirelessAssignmentEventsTable).values({
+        projectId: assignment.projectId,
+        cameraId: assignment.cameraId,
+        photoId: assignment.photoId,
+        fileName: assignment.fileName,
+        eventType: 'late_qr_resolution',
+        fromStudentId: null,
+        toStudentId: student.id,
+        details: resolution.mode === 'selection'
+          ? `Resolved by selection recorded at ${resolution.evidenceAt}; captured ${new Date(assignment.capturedAtMs!).toISOString()}.`
+          : `Resolved by QR marker received at ${resolution.evidenceAt}; captured ${new Date(assignment.capturedAtMs!).toISOString()}.`,
+        eventAt: updatedAt,
+      }).run()
+      if (journalKey) tx.delete(settingsTable).where(eq(settingsTable.key, journalKey)).run()
+    })
+  }
+  if (project.photoStoragePolicyVersion === 2) {
+    await relocateManagedPhotoFiles(
+      db,
+      getPhotosDir(),
+      [photo.filePath, ...imageFiles.map((file) => file.storedPath)],
+      destinationDir,
+      commitAssignment,
+      desiredFileNames,
+    )
+  } else {
+    const storedPath = await copyToProjectFolder(photo.filePath, photo.fileName, destinationDir)
+    commitAssignment(new Map([[resolve(photo.filePath), storedPath]]))
+  }
 
   const winNow = win ?? getMainWindow()
   winNow?.webContents.send('photo:reassigned', {
@@ -1174,12 +1234,12 @@ async function handleQrMarker(
     reference: qrResult.studentId,
   })
   if (decision.kind === 'review') {
-    recordUnmatched(db, win, projectId, capture, decision.reason)
+    await recordUnmatched(db, win, projectId, capture, decision.reason)
     emitActiveStudentChanged(projectId, null, 'none')
     return 'unmatched'
   }
   if (!student) {
-    recordUnmatched(
+    await recordUnmatched(
       db,
       win,
       projectId,
@@ -1213,7 +1273,7 @@ async function handleWirelessQrMarker(
   if (!cameraId) return 'unmatched'
   if (!Number.isFinite(capture.wirelessExifCapturedAtMs)) {
     const reason = 'QR marker has no readable EXIF capture time; portraits from this camera will not be guessed.'
-    recordUnmatched(db, win, projectId, capture, reason, {
+    await recordUnmatched(db, win, projectId, capture, reason, {
       cameraId,
       capturedAtMs: null,
       receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
@@ -1229,7 +1289,7 @@ async function handleWirelessQrMarker(
     || receivedAtMs - markerTimeMs > WIRELESS_MAX_TRANSFER_AGE_MS
   ) {
     const reason = 'QR marker EXIF time is inconsistent with Mac receipt time; verify the camera clock.'
-    recordUnmatched(db, win, projectId, capture, reason, {
+    await recordUnmatched(db, win, projectId, capture, reason, {
       cameraId,
       capturedAtMs: capture.wirelessExifCapturedAtMs!,
       receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
@@ -1249,7 +1309,7 @@ async function handleWirelessQrMarker(
 
   if (!student) {
     const reason = `QR marker "${qrResult.studentId}" does not match a student in this project.`
-    recordUnmatched(db, win, projectId, capture, reason, {
+    await recordUnmatched(db, win, projectId, capture, reason, {
       cameraId,
       capturedAtMs: capture.wirelessExifCapturedAtMs,
       receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
@@ -1317,7 +1377,7 @@ async function handleWirelessCapture(
     : invalidClock
       ? 'Camera time differs from the Desktop clock by more than 24 hours.'
       : 'Waiting for the saved student-selection or same-camera QR timeline.'
-  recordUnmatched(db, win, projectId, capture, reason, {
+  await recordUnmatched(db, win, projectId, capture, reason, {
     cameraId,
     capturedAtMs: Number.isFinite(timestamp) ? timestamp as number : null,
     receivedAtMs: capture.wirelessReceivedAtMs ?? Date.now(),
@@ -2261,10 +2321,14 @@ async function handleNewPhoto(
     const classRow = group.classId === null
       ? undefined
       : db.select().from(classesTable).where(eq(classesTable.id, group.classId)).get()
-    const destination = join(
-      getPhotosDir(), safeFolderName(project.schoolName),
-      safeFolderName(classRow?.className ?? 'Unassigned Class'), safeFolderName(group.name),
-    )
+    const destination = project.photoStoragePolicyVersion === 2
+      ? getGroupPhotoFolder(
+        getPhotosDir(), project, classRow?.className ?? 'Unassigned Class', group.name,
+      )
+      : join(
+        getPhotosDir(), safeFolderName(project.schoolName),
+        safeFolderName(classRow?.className ?? 'Unassigned Class'), safeFolderName(group.name),
+      )
     mkdirSync(destination, { recursive: true })
     const storedPath = join(destination, formatGroupPhotoName(
       classRow?.className ?? 'Unassigned Class',
@@ -2310,7 +2374,7 @@ async function handleNewPhoto(
     qrResult = await readQrFromImage(capture.filePath, capture.sourceBuffer)
     if (qrResult) {
       if (sequenceState.manualStudentId !== null) {
-        recordUnmatched(
+        await recordUnmatched(
           db,
           win,
           projectId,
@@ -2459,7 +2523,7 @@ async function handleNewPhoto(
   // No target was active at arrival and no filename/QR identity was found.
   // Never consult the mutable sequence state here: a later QR/manual event
   // must not claim an older ambiguous file.
-  recordUnmatched(db, win, projectId, capture, 'Capture had no identity at filesystem arrival')
+  await recordUnmatched(db, win, projectId, capture, 'Capture had no identity at filesystem arrival')
   return 'unmatched'
 }
 
@@ -2479,7 +2543,7 @@ async function copyToProjectFolder(
     } while (existsSync(destinationPath))
   }
   if (resolve(sourcePath) !== resolve(destinationPath)) {
-    await copyFile(sourcePath, destinationPath)
+    await copyFile(sourcePath, destinationPath, constants.COPYFILE_EXCL)
   }
   return destinationPath
 }
@@ -2510,14 +2574,23 @@ async function persistQrMarker(
   const classRow = db.select().from(classesTable).where(eq(classesTable.id, student.classId)).get()
   if (!project) throw new Error(`Project ${projectId} not found`)
 
-  const projectFolder = safeFolderName(project.schoolName)
-  const classFolder = safeFolderName(classRow?.className ?? 'Unassigned Class')
-  const studentFolder = safeFolderName(formatStudentFolderName(
-    student.firstName,
-    student.lastName,
-    student.generatedStudentId,
-  ))
-  const markerDir = join(getPhotosDir(), projectFolder, classFolder, studentFolder, 'QR Markers')
+  const markerDir = join(
+    project.photoStoragePolicyVersion === 2
+      ? getPersonPhotoFolder(
+        getPhotosDir(), project, classRow?.className ?? 'Unassigned Class', student,
+      )
+      : join(
+        getPhotosDir(),
+        safeFolderName(project.schoolName),
+        safeFolderName(classRow?.className ?? 'Unassigned Class'),
+        safeFolderName(formatStudentFolderName(
+          student.firstName,
+          student.lastName,
+          student.generatedStudentId,
+        )),
+      ),
+    'QR Markers',
+  )
   const storedPath = await copyToProjectFolder(capture.filePath, capture.fileName, markerDir)
   const result = recordQrMarker(db, {
     projectId,
@@ -2573,20 +2646,48 @@ async function handleNewRaw(
 
   const task = session.persistence.then(async () => {
     await session.previewScheduler.waitForIdle()
-    const storage = getProjectStorage(projectId, project)
-    const outputFileName = nextAvailableFileName(
-      [storage.rawOriginals],
-      capture.fileName,
-    )
+    const capturedAt = new Date(capture.capturedAtMs).toISOString()
+    const pairAssignment = project.photoStoragePolicyVersion === 2 && findCapturePairAssignment(db, {
+      projectId,
+      studentId: pairingStudent?.id ?? null,
+      groupId: null,
+      fileName: capture.fileName,
+      capturedAt,
+      strictStudentOwnership: capture.strictStudentOwnership,
+    })
+    const resolvedStudent = pairAssignment
+      ? pairAssignment.studentId === null ? undefined : findProjectStudent(db, projectId, pairAssignment.studentId)
+      : pairingStudent
+    const resolvedClass = pairAssignment && pairAssignment.classId
+      ? db.select().from(classesTable).where(eq(classesTable.id, pairAssignment.classId)).get()
+      : resolvedStudent
+        ? db.select().from(classesTable).where(eq(classesTable.id, resolvedStudent.classId)).get()
+        : undefined
+    const destinationDir = project.photoStoragePolicyVersion === 2
+      ? resolvedStudent
+        ? getPersonPhotoFolder(
+          getPhotosDir(), project, resolvedClass?.className ?? 'Unassigned Class', resolvedStudent,
+        )
+        : getUnassignedPhotoFolder(getPhotosDir(), project)
+      : getProjectStorage(projectId, project).rawOriginals
+    const rawFileName = project.photoStoragePolicyVersion === 2 && resolvedStudent
+      ? formatUnifiedStudentPhotoName(
+        resolvedStudent.firstName,
+        resolvedStudent.lastName,
+        resolvedStudent.generatedStudentId,
+        capture.fileName,
+      )
+      : capture.fileName
+    const outputFileName = nextAvailableFileName([destinationDir], rawFileName)
     markImagePipeline(
       capture.diagnosticId,
       'file move started',
-      'destination=RAW originals mode=async-copy',
+      `destination=${destinationDir} mode=async-copy`,
     )
     const storedPath = await copyToProjectFolder(
       capture.filePath,
       outputFileName,
-      storage.rawOriginals,
+      destinationDir,
     )
     markImagePipeline(
       capture.diagnosticId,
@@ -2601,13 +2702,16 @@ async function handleNewRaw(
       },
       persistSynchronously: () => recordRawCapture(db, {
         projectId,
-        studentId: null,
-        classId: null,
+        studentId: project.photoStoragePolicyVersion === 2 ? (resolvedStudent?.id ?? null) : null,
+        classId: project.photoStoragePolicyVersion === 2
+          ? (resolvedClass?.id ?? resolvedStudent?.classId ?? null)
+          : null,
+        groupId: project.photoStoragePolicyVersion === 2 ? null : undefined,
         pairingStudentId: pairingStudent?.id ?? null,
         filePath: capture.filePath,
         storedPath,
         fileName: capture.fileName,
-        capturedAt: new Date(capture.capturedAtMs).toISOString(),
+        capturedAt,
         strictStudentOwnership: capture.strictStudentOwnership,
       }),
     })
@@ -2620,6 +2724,12 @@ async function handleNewRaw(
     const result = boundary.value
 
     if (result.kind === 'duplicate') return
+    if (project.photoStoragePolicyVersion === 2 && result.kind === 'created') {
+      void generateLivePreview(storedPath, {
+        previewKey: `gallery-capture-${result.captureId}`,
+        cacheDir: getLivePreviewCacheDir(app.getPath('home')),
+      }).catch(() => {})
+    }
     notifyLiveUploadJobQueued(projectId)
     markImagePipeline(capture.diagnosticId, 'database write complete', `capture=${result.captureId}`)
     const savedCapture = db
@@ -2715,7 +2825,7 @@ async function finishMatchedPhoto(
 
 }
 
-function recordUnmatched(
+async function recordUnmatched(
   db: ReturnType<typeof getDb>,
   win: BrowserWindow | null,
   projectId: number,
@@ -2727,15 +2837,24 @@ function recordUnmatched(
     receivedAtMs: number
     initialState: 'pending' | 'uncertain'
   },
-): typeof photosTable.$inferSelect {
+): Promise<typeof photosTable.$inferSelect> {
   markImagePipeline(capture.diagnosticId, 'database write started', `file=${capture.fileName}`)
   const createdAt = new Date().toISOString()
+  const project = db.select().from(projectsTable).where(eq(projectsTable.id, projectId)).get()
+  if (!project) throw new Error(`Project ${projectId} not found`)
+  let storedPath = capture.filePath
+  let storedFileName = capture.fileName
+  if (project.photoStoragePolicyVersion === 2) {
+    const destinationDir = getUnassignedPhotoFolder(getPhotosDir(), project)
+    storedFileName = nextAvailableFileName([destinationDir], capture.fileName)
+    storedPath = await copyToProjectFolder(capture.filePath, storedFileName, destinationDir)
+  }
   const photo = db.insert(photosTable)
     .values({
       projectId,
       studentId: null,
-      filePath: capture.filePath,
-      fileName: capture.fileName,
+      filePath: storedPath,
+      fileName: storedFileName,
       capturedAt: new Date(capture.capturedAtMs).toISOString(),
       isMatched: false,
       createdAt,
@@ -2773,8 +2892,8 @@ function recordUnmatched(
   win?.webContents.send('photo:unmatched', {
     projectId,
     photoId: photo.id,
-    filePath: capture.filePath,
-    fileName: capture.fileName,
+    filePath: storedPath,
+    fileName: storedFileName,
     reason,
   })
   markImagePipeline(capture.diagnosticId, 'IPC event sent', 'unmatched local capture')

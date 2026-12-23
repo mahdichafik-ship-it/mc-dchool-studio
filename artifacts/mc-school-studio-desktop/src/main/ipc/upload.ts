@@ -233,7 +233,7 @@ type DesktopProjectSummary = {
 }
 
 type DesktopProjectBundle = {
-  project: { id: number; projectType?: unknown }
+  project: { id: number; projectType?: unknown; createdAt?: string }
   classes: Array<{ id: number; className: string }>
   students: Array<{
     id: number
@@ -394,7 +394,7 @@ export async function syncClassCloudIdentity(
     }
     db.transaction((tx) => {
       tx.update(projectsTable)
-        .set({ cloudId: cloudProject.id, projectType: normalizeProjectType(bundle.project.projectType) })
+        .set({ cloudId: cloudProject.id, projectType: normalizeProjectType(bundle.project.projectType), createdAt: bundle.project.createdAt ?? project.createdAt })
         .where(eq(projectsTable.id, projectId))
         .run()
       tx.update(classesTable)
@@ -573,7 +573,7 @@ async function repairCloudIdentity(
 
   db.transaction((tx) => {
     tx.update(projectsTable)
-      .set({ cloudId: bundle.project.id, projectType: normalizeProjectType(bundle.project.projectType) })
+      .set({ cloudId: bundle.project.id, projectType: normalizeProjectType(bundle.project.projectType), createdAt: bundle.project.createdAt ?? project.createdAt })
       .where(eq(projectsTable.id, projectId))
       .run()
 

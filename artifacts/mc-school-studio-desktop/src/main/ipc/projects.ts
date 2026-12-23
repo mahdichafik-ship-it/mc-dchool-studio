@@ -23,6 +23,10 @@ import {
   getProjectStorageLayout,
 } from '../lib/storageLayout'
 import { formatStudentFolderName } from '../lib/photoFileNaming'
+import {
+  getProjectPhotoRoot,
+  shouldUseUnifiedPhotoStorage,
+} from '../lib/projectPhotoStorage'
 import { syncClassCloudIdentity, syncStudentCloudIdentity, getSetting, setSetting, waitForActiveUploads } from './upload'
 import { getNewDefaultGroupMemberIds, serializeDefaultGroupRosterSnapshot } from '../lib/groupRoster'
 import {
@@ -258,7 +262,7 @@ export function prepareProjectFolders(
   const project = projectDb.select().from(projectsTable).where(eq(projectsTable.id, projectId)).get()
   if (!project) return
 
-  const projectDir = join(getPhotosDir(), safeProjectFolderName(project.schoolName))
+  const projectDir = getProjectPhotoRoot(getPhotosDir(), project)
   mkdirSync(projectDir, { recursive: true })
 
   const classes = projectDb.select().from(classesTable).where(eq(classesTable.projectId, projectId)).all()
@@ -282,6 +286,7 @@ export function prepareProjectFolders(
     }
   }
 
+  if (project.photoStoragePolicyVersion === 2) return
   ensureProjectStorageLayout(
     getProjectStorageLayout(
       getPhotoSystemLayout(dirname(getPhotosDir())),
@@ -463,6 +468,8 @@ export function registerProjectHandlers() {
           contactEmail: p.contactEmail ?? null,
           contactPhone: p.contactPhone ?? null,
           notes: p.notes ?? null,
+          photoStoragePolicyVersion: existing.photoStoragePolicyVersion,
+          createdAt: p.createdAt ?? existing.createdAt,
           updatedAt: now(),
         })
         .where(eq(projectsTable.id, existing.id))
@@ -484,6 +491,7 @@ export function registerProjectHandlers() {
           contactPhone: p.contactPhone ?? null,
           notes: p.notes ?? null,
           createdAt: p.createdAt ?? now(),
+          photoStoragePolicyVersion: shouldUseUnifiedPhotoStorage(p.createdAt) ? 2 : 1,
           updatedAt: now(),
         })
         .returning()

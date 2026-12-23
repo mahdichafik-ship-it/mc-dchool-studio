@@ -1,10 +1,11 @@
 import { app, ipcMain, shell, BrowserWindow } from 'electron'
 import { copyFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from 'fs'
-import { basename, dirname, extname, join } from 'path'
+import { basename, dirname, extname, join, resolve } from 'path'
 import { randomUUID } from 'crypto'
 import { and, eq, count, or, isNull, ne, inArray, asc } from 'drizzle-orm'
 import { getDb, getPhotosDir } from '../db'
 import {
+  classesTable, settingsTable,
   capturesTable,
   groupMembersTable,
   groupsTable,
@@ -28,6 +29,9 @@ import { reconcileLegacyPhotosAsCaptures } from '../lib/captureRepository'
 import { buildCaptureReviewStatus } from '../lib/captureReviewStatus'
 import { groupFiveStarReplacementIds, portraitFiveStarReplacementIds } from '../lib/reviewRatingReplacement'
 import { photoReassignmentMoveBlockReason } from '../lib/photoReassignmentMovePolicy'
+import { getGroupPhotoFolder, getPersonPhotoFolder } from '../lib/projectPhotoStorage'
+import { relocateManagedPhotoFiles, type PhotoPathMap } from '../lib/managedPhotoRelocation'
+import { formatGroupPhotoName, formatUnifiedStudentPhotoName } from '../lib/photoFileNaming'
 import { syncCaptureReview, syncGroupCaptureReview } from './upload'
 import {
   groupCaptureBatchMoveBlockReason,
@@ -399,7 +403,7 @@ export function registerPhotoHandlers() {
           .where(eq(imageFilesTable.captureId, capture.id))
           .all()
         const jpegFile = files.find((file) => file.fileRole === 'JPEG')
-        const sourcePath = jpegFile?.storedPath ?? photo?.filePath
+        const sourcePath = jpegFile?.storedPath ?? photo?.filePath ?? files.find(f => f.fileRole === 'RAW')?.storedPath
         const previewPath = sourcePath
           ? await getCachedLivePreview(
             `gallery-capture-${capture.id}`,
@@ -426,7 +430,7 @@ export function registerPhotoHandlers() {
           assignmentLocked: capture.assignmentLocked,
           files: files.map((file) => rowToCaptureFile(
             file,
-            file.fileRole === 'JPEG' ? previewUrl : undefined,
+            file.fileRole === 'JPEG' || !jpegFile ? previewUrl : undefined,
           )),
           thumbnailData: null,
           legacyPhoto: photo ? rowToPhoto(photo, null, previewUrl) : null,
@@ -674,43 +678,55 @@ export function registerPhotoHandlers() {
         eq(studentsTable.projectId, photo.projectId),
       )).get()
       if (!student) throw new Error('Choose a student from this project.')
-      const destDir = join(getPhotosDir(), String(photo.projectId), student.generatedStudentId)
-      mkdirSync(destDir, { recursive: true })
-      const moves = (imageFiles.length > 0 ? imageFiles.map((file) => ({
-        source: file.storedPath,
-        target: join(destDir, basename(file.storedPath)),
-      })) : [{ source: photo.filePath, target: join(destDir, photo.fileName) }])
-      if (!moves.some((move) => move.source === photo.filePath)) {
-        moves.push({ source: photo.filePath, target: join(destDir, photo.fileName) })
+      const authoritativePaths = [...new Set([
+        photo.filePath,
+        ...imageFiles.map((file) => file.storedPath),
+      ])]
+      const destinationFileNames = new Map<string, string>()
+      for (const file of imageFiles) {
+        destinationFileNames.set(
+          resolve(file.storedPath),
+          formatUnifiedStudentPhotoName(
+            student.firstName,
+            student.lastName,
+            student.generatedStudentId,
+            file.originalFilename,
+          ),
+        )
       }
-      if (moves.some(({ target, source }) => target !== source && existsSync(target))) {
-        throw new Error('A file with that name already exists in the destination student folder.')
+      if (!destinationFileNames.has(resolve(photo.filePath))) {
+        destinationFileNames.set(
+          resolve(photo.filePath),
+          formatUnifiedStudentPhotoName(
+            student.firstName,
+            student.lastName,
+            student.generatedStudentId,
+            photo.fileName,
+          ),
+        )
       }
-      if (moves.some(({ source }) => !existsSync(source))) {
+      if (authoritativePaths.some((path) => !existsSync(path))) {
         throw new Error('A paired photo file is missing. Nothing was reassigned.')
       }
-      const copied: string[] = []
-      try {
-        for (const { source, target } of moves) {
-          if (source === target) continue
-          copyFileSync(source, target)
-          copied.push(target)
-        }
-        const photoPath = moves.find((move) => move.source === photo.filePath)?.target ?? join(destDir, photo.fileName)
+      const commitReassignment = (pathMap: PhotoPathMap = new Map(), journalKey?: string) => {
         db.transaction((tx) => {
           tx.update(photosTable)
-            .set({ studentId, filePath: photoPath, isMatched: true })
+            .set({
+              studentId,
+              isMatched: true,
+              filePath: pathMap.get(resolve(photo.filePath)) ?? photo.filePath,
+              fileName: basename(pathMap.get(resolve(photo.filePath)) ?? photo.filePath),
+            })
             .where(eq(photosTable.id, photoId)).run()
           if (capture) {
-            for (const file of imageFiles) {
-              const move = moves.find((candidate) => candidate.source === file.storedPath)
-              if (move) tx.update(imageFilesTable)
-                .set({ storedPath: move.target })
-                .where(eq(imageFilesTable.id, file.id)).run()
-            }
             tx.update(capturesTable)
               .set({ studentId, classId: student.classId, assignmentLocked: true, updatedAt: now() })
               .where(eq(capturesTable.id, capture.id)).run()
+            for (const file of imageFiles) {
+              tx.update(imageFilesTable)
+                .set({ storedPath: pathMap.get(resolve(file.storedPath)) ?? file.storedPath })
+                .where(eq(imageFilesTable.id, file.id)).run()
+            }
           }
           const wirelessAssignment = tx.select().from(wirelessAssignmentQueueTable)
             .where(eq(wirelessAssignmentQueueTable.photoId, photoId)).get()
@@ -737,12 +753,90 @@ export function registerPhotoHandlers() {
               eventAt: assignedAt,
             }).run()
           }
+          if (journalKey) tx.delete(settingsTable).where(eq(settingsTable.key, journalKey)).run()
         })
-      } catch (error) {
-        for (const filePath of copied) {
-          try { if (existsSync(filePath)) unlinkSync(filePath) } catch {}
+      }
+      if (project?.photoStoragePolicyVersion === 2) {
+        const classRow = db.select().from(classesTable).where(eq(classesTable.id, student.classId)).get()
+        await relocateManagedPhotoFiles(
+          db,
+          getPhotosDir(),
+          authoritativePaths,
+          getPersonPhotoFolder(getPhotosDir(), project, classRow?.className ?? 'Unassigned Class', student),
+          commitReassignment,
+          destinationFileNames,
+        )
+      } else {
+        const destDir = join(getPhotosDir(), String(photo.projectId), student.generatedStudentId)
+        mkdirSync(destDir, { recursive: true })
+        const moves = (imageFiles.length > 0 ? imageFiles.map((file) => ({
+          source: file.storedPath,
+          target: join(destDir, basename(file.storedPath)),
+        })) : [{ source: photo.filePath, target: join(destDir, photo.fileName) }])
+        if (!moves.some((move) => move.source === photo.filePath)) {
+          moves.push({ source: photo.filePath, target: join(destDir, photo.fileName) })
         }
-        throw error
+        if (moves.some(({ target, source }) => target !== source && existsSync(target))) {
+          throw new Error('A file with that name already exists in the destination student folder.')
+        }
+        if (moves.some(({ source }) => !existsSync(source))) {
+          throw new Error('A paired photo file is missing. Nothing was reassigned.')
+        }
+        const copied: string[] = []
+        try {
+          for (const { source, target } of moves) {
+            if (source === target) continue
+            copyFileSync(source, target)
+            copied.push(target)
+          }
+          const photoPath = moves.find((move) => move.source === photo.filePath)?.target ?? join(destDir, photo.fileName)
+          db.transaction((tx) => {
+            tx.update(photosTable)
+              .set({ studentId, filePath: photoPath, isMatched: true })
+              .where(eq(photosTable.id, photoId)).run()
+            if (capture) {
+              for (const file of imageFiles) {
+                const move = moves.find((candidate) => candidate.source === file.storedPath)
+                if (move) tx.update(imageFilesTable)
+                  .set({ storedPath: move.target })
+                  .where(eq(imageFilesTable.id, file.id)).run()
+              }
+              tx.update(capturesTable)
+                .set({ studentId, classId: student.classId, assignmentLocked: true, updatedAt: now() })
+                .where(eq(capturesTable.id, capture.id)).run()
+            }
+            const wirelessAssignment = tx.select().from(wirelessAssignmentQueueTable)
+              .where(eq(wirelessAssignmentQueueTable.photoId, photoId)).get()
+            if (wirelessAssignment) {
+              const assignedAt = now()
+              tx.update(wirelessAssignmentQueueTable)
+                .set({
+                  state: 'manual',
+                  assignedStudentId: studentId,
+                  reason: 'Assigned manually by the photographer.',
+                  updatedAt: assignedAt,
+                })
+                .where(eq(wirelessAssignmentQueueTable.id, wirelessAssignment.id))
+                .run()
+              tx.insert(wirelessAssignmentEventsTable).values({
+                projectId: photo.projectId,
+                cameraId: wirelessAssignment.cameraId,
+                photoId,
+                fileName: wirelessAssignment.fileName,
+                eventType: 'manual_assignment',
+                fromStudentId: photo.studentId,
+                toStudentId: studentId,
+                details: 'Manual assignment from the Desktop review interface.',
+                eventAt: assignedAt,
+              }).run()
+            }
+          })
+        } catch (error) {
+          for (const filePath of copied) {
+            try { if (existsSync(filePath)) unlinkSync(filePath) } catch {}
+          }
+          throw error
+        }
       }
 
       // Notify renderer so sidebar counts update immediately
@@ -817,32 +911,87 @@ export function registerPhotoHandlers() {
       if (blockReason) throw new Error(blockReason)
 
       const updatedAt = now()
-      db.transaction((tx) => {
-        for (const winner of destinationWinners) {
+      const compatibilityCapture = db.select().from(capturesTable).where(and(
+        eq(capturesTable.projectId, projectId),
+        eq(capturesTable.captureKey, source.captureKey),
+      )).get()
+      const compatibilityFiles = compatibilityCapture
+        ? db.select().from(imageFilesTable)
+          .where(eq(imageFilesTable.captureId, compatibilityCapture.id)).all()
+        : []
+      const commitGroupMove = (pathMap: PhotoPathMap = new Map(), journalKey?: string) => {
+        db.transaction((tx) => {
+          for (const winner of destinationWinners) {
+            tx.update(groupCapturesTable).set({
+              rating: 0,
+              reviewSyncPending: true,
+              updatedAt,
+            }).where(eq(groupCapturesTable.id, winner.id)).run()
+          }
+          tx.update(capturesTable).set({
+            groupId: String(groupId),
+            classId: destination.classId,
+            updatedAt,
+          }).where(and(
+            eq(capturesTable.projectId, projectId),
+            eq(capturesTable.captureKey, source.captureKey),
+          )).run()
           tx.update(groupCapturesTable).set({
-            rating: 0,
+            groupId,
+            classId: destination.classId,
             reviewSyncPending: true,
             updatedAt,
-          }).where(eq(groupCapturesTable.id, winner.id)).run()
+          }).where(and(
+            eq(groupCapturesTable.id, captureId),
+            eq(groupCapturesTable.projectId, projectId),
+          )).run()
+          for (const file of sourceFiles) {
+            const nextPath = pathMap.get(resolve(file.storedPath)) ?? file.storedPath
+            if (nextPath !== file.storedPath) {
+              tx.update(groupCaptureFilesTable).set({ storedPath: nextPath })
+                .where(eq(groupCaptureFilesTable.id, file.id)).run()
+            }
+          }
+          for (const file of compatibilityFiles) {
+            const nextPath = pathMap.get(resolve(file.storedPath)) ?? file.storedPath
+            if (nextPath !== file.storedPath) {
+              tx.update(imageFilesTable).set({ storedPath: nextPath })
+                .where(eq(imageFilesTable.id, file.id)).run()
+            }
+          }
+          if (journalKey) tx.delete(settingsTable).where(eq(settingsTable.key, journalKey)).run()
+        })
+      }
+      if (project.photoStoragePolicyVersion === 2 && sourceFiles.length > 0) {
+        const destinationClass = destination.classId === null
+          ? undefined
+          : db.select().from(classesTable).where(eq(classesTable.id, destination.classId)).get()
+        const destinationClassName = destinationClass?.className ?? 'Unassigned Class'
+        const destinationDir = getGroupPhotoFolder(
+          getPhotosDir(), project, destinationClassName, destination.name,
+        )
+        const destinationFileNames = new Map<string, string>()
+        for (const file of [...sourceFiles, ...compatibilityFiles]) {
+          destinationFileNames.set(
+            resolve(file.storedPath),
+            formatGroupPhotoName(
+              destinationClassName,
+              destination.name,
+              file.originalFilename,
+              file.sourcePath ?? file.storedPath,
+            ),
+          )
         }
-        tx.update(capturesTable).set({
-          groupId: String(groupId),
-          classId: destination.classId,
-          updatedAt,
-        }).where(and(
-          eq(capturesTable.projectId, projectId),
-          eq(capturesTable.captureKey, source.captureKey),
-        )).run()
-        tx.update(groupCapturesTable).set({
-          groupId,
-          classId: destination.classId,
-          reviewSyncPending: true,
-          updatedAt,
-        }).where(and(
-          eq(groupCapturesTable.id, captureId),
-          eq(groupCapturesTable.projectId, projectId),
-        )).run()
-      })
+        const paths = [...new Set([
+          ...sourceFiles.map((file) => file.storedPath),
+          ...compatibilityFiles.map((file) => file.storedPath),
+        ])]
+        await relocateManagedPhotoFiles(
+          db, getPhotosDir(), paths, destinationDir, commitGroupMove, destinationFileNames,
+        )
+      } else {
+        commitGroupMove()
+      }
 
       const win = getMainWindow()
       win?.webContents.send('groupCapture:updated', { projectId, groupId: source.groupId })
@@ -871,7 +1020,7 @@ export function registerPhotoHandlers() {
         throw new Error('Choose valid class photos and a destination class.')
       }
 
-      const moved = db.transaction((tx) => {
+      const commitBatch = (paths: PhotoPathMap = new Map(), journalKey?: string) => db.transaction((tx) => {
         const project = tx.select().from(projectsTable).where(eq(projectsTable.id, projectId)).get()
         if (!project) throw new Error('Project not found.')
 
@@ -938,6 +1087,21 @@ export function registerPhotoHandlers() {
         })
         if (blockReason) throw new Error(blockReason)
 
+        if (journalKey) {
+          for (const file of sourceFiles) {
+            const storedPath = paths.get(resolve(file.storedPath))
+            if (!storedPath) throw new Error('Class photo changed during move.')
+            tx.update(groupCaptureFilesTable).set({ storedPath }).where(eq(groupCaptureFilesTable.id, file.id)).run()
+            const key = sources.find(source => source.id === file.captureId)!.captureKey
+            const mirror = tx.select().from(capturesTable).where(and(
+              eq(capturesTable.projectId, projectId), eq(capturesTable.captureKey, key),
+            )).get()
+            if (mirror) tx.update(imageFilesTable).set({ storedPath }).where(and(
+              eq(imageFilesTable.captureId, mirror.id), eq(imageFilesTable.storedPath, file.storedPath),
+            )).run()
+          }
+          tx.delete(settingsTable).where(eq(settingsTable.key, journalKey)).run()
+        }
         const updatedAt = now()
         for (const winner of destinationWinners) {
           tx.update(groupCapturesTable).set({
@@ -975,6 +1139,30 @@ export function registerPhotoHandlers() {
         }
       })
 
+      const project = db.select().from(projectsTable).where(eq(projectsTable.id, projectId)).get()
+      let moved!: ReturnType<typeof commitBatch>
+      if (project?.photoStoragePolicyVersion === 2) {
+        const destination = db.select().from(groupsTable).where(and(
+          eq(groupsTable.projectId, projectId), eq(groupsTable.id, groupId),
+        )).get()
+        if (!destination?.classId) throw new Error('Choose a destination class.')
+        const className = db.select().from(classesTable).where(eq(classesTable.id, destination.classId)).get()?.className ?? destination.name
+        const files = db.select({ file: groupCaptureFilesTable }).from(groupCaptureFilesTable)
+          .innerJoin(groupCapturesTable, eq(groupCapturesTable.id, groupCaptureFilesTable.captureId))
+          .where(and(eq(groupCapturesTable.projectId, projectId), inArray(groupCapturesTable.id, uniqueCaptureIds)))
+          .all().map(row => row.file)
+        if (files.some(file => file.fileUrl || file.uploadStatus || file.galleryReady) || project.finishedAt) {
+          throw new Error('Only local class photos can be moved.')
+        }
+        await relocateManagedPhotoFiles(db, getPhotosDir(), files.map(file => file.storedPath),
+          getGroupPhotoFolder(getPhotosDir(), project, className, destination.name),
+          (paths, key) => { moved = commitBatch(paths, key) },
+          new Map(files.map(file => [resolve(file.storedPath), formatGroupPhotoName(
+            className, destination.name, file.originalFilename, file.sourcePath ?? file.storedPath,
+          )])),
+        )
+      } else moved = commitBatch()
+
       const win = getMainWindow()
       win?.webContents.send('groupCapture:updated', { projectId, groupId: moved.fromGroupId })
       win?.webContents.send('groupCapture:updated', { projectId, groupId: moved.toGroupId })
@@ -1011,12 +1199,13 @@ export function registerPhotoHandlers() {
     if (files.some((file) => !existsSync(file.storedPath))) {
       throw new Error('A capture file is missing. Nothing was moved.')
     }
+    const resolvedClassId = group.classId ?? (photo.studentId
+      ? db.select({ classId: studentsTable.classId }).from(studentsTable).where(eq(studentsTable.id, photo.studentId)).get()?.classId ?? null
+      : null)
     const groupCapture = db.insert(groupCapturesTable).values({
       captureKey: randomUUID(),
       projectId: photo.projectId,
-      classId: group.classId ?? (photo.studentId
-        ? db.select({ classId: studentsTable.classId }).from(studentsTable).where(eq(studentsTable.id, photo.studentId)).get()?.classId ?? null
-        : null),
+      classId: resolvedClassId,
       groupId,
       baseFilename: capture?.baseFilename ?? basename(photo.fileName, extname(photo.fileName)),
       capturedAt: capture?.capturedAt ?? photo.capturedAt,
@@ -1026,14 +1215,14 @@ export function registerPhotoHandlers() {
       updatedAt: now(),
     }).returning().get()
     if (!groupCapture) throw new Error('The group photo could not be created.')
-    try {
+    const commitMoveToGroup = (pathMap: PhotoPathMap = new Map(), journalKey?: string) => {
       db.transaction((tx) => {
         tx.insert(groupCaptureFilesTable).values(files.map((file) => ({
           captureId: groupCapture.id,
           fileRole: file.fileRole,
           fileFormat: file.fileFormat,
           originalFilename: file.originalFilename,
-          storedPath: file.storedPath,
+          storedPath: pathMap.get(resolve(file.storedPath)) ?? file.storedPath,
           sourcePath: file.sourcePath,
           fileSize: file.fileSize,
           uploadStatus: null,
@@ -1046,7 +1235,41 @@ export function registerPhotoHandlers() {
         }
         if (capture) tx.delete(capturesTable).where(eq(capturesTable.id, capture.id)).run()
         tx.delete(photosTable).where(eq(photosTable.id, photo.id)).run()
+        if (journalKey) tx.delete(settingsTable).where(eq(settingsTable.key, journalKey)).run()
       })
+    }
+    try {
+      if (project?.photoStoragePolicyVersion === 2) {
+        const destinationClass = resolvedClassId === null
+          ? undefined
+          : db.select().from(classesTable).where(eq(classesTable.id, resolvedClassId)).get()
+        const destinationClassName = destinationClass?.className ?? 'Unassigned Class'
+        const destinationDir = getGroupPhotoFolder(
+          getPhotosDir(), project, destinationClassName, group.name,
+        )
+        const destinationFileNames = new Map<string, string>()
+        for (const file of files) {
+          destinationFileNames.set(
+            resolve(file.storedPath),
+            formatGroupPhotoName(
+              destinationClassName,
+              group.name,
+              file.originalFilename,
+              file.sourcePath ?? file.storedPath,
+            ),
+          )
+        }
+        await relocateManagedPhotoFiles(
+          db,
+          getPhotosDir(),
+          files.map((file) => file.storedPath),
+          destinationDir,
+          commitMoveToGroup,
+          destinationFileNames,
+        )
+      } else {
+        commitMoveToGroup()
+      }
     } catch (error) {
       db.delete(groupCapturesTable).where(eq(groupCapturesTable.id, groupCapture.id)).run()
       throw error

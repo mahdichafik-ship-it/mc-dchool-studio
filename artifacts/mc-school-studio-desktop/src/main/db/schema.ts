@@ -12,6 +12,7 @@ export const projectsTable = sqliteTable('projects', {
   cloudId: integer('cloud_id'),
   schoolName: text('school_name').notNull(),
   projectType: text('project_type').$type<'school' | 'corporate'>().notNull().default('school'),
+  photoStoragePolicyVersion: integer('photo_storage_policy_version').notNull().default(1),
   photoDate: text('photo_date'),
   address: text('address'),
   contactName: text('contact_name'),

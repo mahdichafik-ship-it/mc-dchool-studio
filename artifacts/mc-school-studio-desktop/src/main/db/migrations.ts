@@ -1,11 +1,90 @@
+import { realpathSync, existsSync, mkdirSync, linkSync, unlinkSync, lstatSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 
 export interface SqliteSchemaDatabase {
   pragma(source: string): unknown
   exec(source: string): void
   prepare?: (source: string) => {
-    all?: () => Array<Record<string, unknown>>
+    all?: (...params: unknown[]) => Array<Record<string, unknown>>
     run?: (...params: unknown[]) => unknown
+  }
+}
+
+/**
+ * Recover a photo-folder move interrupted by process exit. The journal is
+ * removed only after the files and database paths agree again.
+ */
+export function recoverManagedPhotoMoveJournals(sqlite: SqliteSchemaDatabase, photosDir: string): void {
+  const journals = sqlite.prepare?.(
+    "SELECT key, value FROM settings WHERE key LIKE 'managed_photo_move:%'",
+  )?.all?.() ?? []
+  const hasStoredPath = sqlite.prepare?.(`
+    SELECT EXISTS(
+      SELECT 1 FROM photos WHERE file_path = ?
+      UNION ALL SELECT 1 FROM image_files WHERE stored_path = ?
+      UNION ALL SELECT 1 FROM group_capture_files WHERE stored_path = ?
+    ) AS found
+  `)
+  const deleteJournal = sqlite.prepare?.('DELETE FROM settings WHERE key = ?')
+
+  for (const journal of journals) {
+    const key = String(journal.key ?? '')
+    let moves: Array<{ from: string; to: string }>
+    try {
+      const parsed = JSON.parse(String(journal.value ?? '{}')) as { moves?: unknown }
+      if (!Array.isArray(parsed.moves)) throw new Error('Move list is missing')
+      moves = parsed.moves.filter((move): move is { from: string; to: string } =>
+        Boolean(move && typeof move === 'object'
+          && typeof (move as { from?: unknown }).from === 'string'
+          && typeof (move as { to?: unknown }).to === 'string'))
+      if (moves.length !== parsed.moves.length) throw new Error('Move list is invalid')
+    } catch (error) {
+      console.error(`[Storage] Could not read interrupted photo move ${key}`, error)
+      continue
+    }
+
+    // Never follow stale journal entries outside the current managed root.
+    const managed = (path: string) => {
+      try {
+        return resolve(path).startsWith(resolve(photosDir) + '/')
+          && realpathSync(dirname(path)).startsWith(realpathSync(photosDir) + '/')
+          && (!existsSync(path) || lstatSync(path).isFile())
+      } catch { return false }
+    }
+    if (moves.some(move => !managed(move.from) || !managed(move.to))) continue
+    const committed = moves.some((move) => {
+      const rows = hasStoredPath?.all?.(move.to, move.to, move.to) ?? []
+      return Number(rows[0]?.found ?? 0) === 1
+    })
+    let recovered = true
+    const orderedMoves = committed ? moves : [...moves].reverse()
+    for (const move of orderedMoves) {
+      const source = committed ? move.from : move.to
+      const destination = committed ? move.to : move.from
+      if (existsSync(source) && !existsSync(destination)) {
+        try {
+          mkdirSync(dirname(destination), { recursive: true })
+          linkSync(source, destination)
+          unlinkSync(source)
+        } catch (error) {
+          console.error(`[Storage] Could not recover photo path ${source}`, error)
+          recovered = false
+        }
+      } else if (existsSync(source) && existsSync(destination)) {
+        // Interrupted between the exclusive link and unlink. Only finish
+        // when both names still identify the very same file.
+        try {
+          const a = lstatSync(source, { bigint: true })
+          const b = lstatSync(destination, { bigint: true })
+          if (a.isFile() && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino) unlinkSync(source)
+          else recovered = false
+        } catch { recovered = false }
+      } else if (!existsSync(destination)) {
+        recovered = false
+      }
+    }
+    if (recovered) deleteJournal?.run?.(key)
   }
 }
 
@@ -54,6 +133,7 @@ export function ensureLegacyColumns(sqlite: SqliteSchemaDatabase): void {
     ['projects', 'sync_failed_files', 'INTEGER NOT NULL DEFAULT 0'],
     ['projects', 'sync_error', 'TEXT'],
     ['projects', 'project_type', "TEXT NOT NULL DEFAULT 'school'"],
+    ['projects', 'photo_storage_policy_version', 'INTEGER NOT NULL DEFAULT 1'],
     ['projects', 'archived_at', 'TEXT'],
     ['projects', 'local_files_deleted_at', 'TEXT'],
   ]

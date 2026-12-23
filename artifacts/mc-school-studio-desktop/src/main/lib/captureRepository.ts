@@ -366,6 +366,7 @@ export function mirrorPhotoAsCapture(
   const candidate = findPairCandidate(db, {
     projectId: photo.projectId,
     studentId: photo.studentId,
+    groupId: null,
     classId: classRow?.id ?? null,
     filePath: sourcePath,
     storedPath: photo.filePath,

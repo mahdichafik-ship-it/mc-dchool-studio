@@ -43,6 +43,24 @@ export function formatStudentPhotoName(
   return `${formatStudentFolderName(firstName, lastName, studentId)}${extname(sourceFileName)}`
 }
 
+export function formatUnifiedStudentPhotoName(
+  firstName: string,
+  lastName: string,
+  studentId: string,
+  sourceFileName: string,
+): string {
+  const sourceStem = safeManagedNameSegment(
+    basename(sourceFileName, extname(sourceFileName)),
+    'Capture',
+  )
+  const personName = [
+    safeManagedNameSegment(firstName, 'Unknown'),
+    safeManagedNameSegment(lastName, 'Person'),
+    safeManagedNameSegment(studentId, 'ID'),
+  ].join('_')
+  return `${personName}_${sourceStem}${extname(sourceFileName)}`
+}
+
 function safeManagedNameSegment(value: string, fallback: string): string {
   const cleaned = value
     .normalize('NFKC')

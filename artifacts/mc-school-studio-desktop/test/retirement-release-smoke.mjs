@@ -878,24 +878,24 @@ try {
     {
       fileRole: 'JPEG',
       originalFilename: 'DSC_9000.JPG',
-      storedFilename: `John_Smith_${studentReference}.JPG`,
+      storedFilename: `John_Smith_${studentReference}_DSC_9000.JPG`,
     },
     {
       fileRole: 'RAW',
       originalFilename: 'DSC_9000.CR3',
-      storedFilename: 'DSC_9000.CR3',
+      storedFilename: `John_Smith_${studentReference}_DSC_9000.CR3`,
     },
   ]
   const secondDroppedFiles = [
     {
       fileRole: 'JPEG',
       originalFilename: 'DSC_9000.JPG',
-      storedFilename: 'Maya_Chen_005678.JPG',
+      storedFilename: 'Maya_Chen_005678_DSC_9000.JPG',
     },
     {
       fileRole: 'RAW',
       originalFilename: 'DSC_9000.CR3',
-      storedFilename: 'DSC_9000-2.CR3',
+      storedFilename: 'Maya_Chen_005678_DSC_9000.CR3',
     },
   ]
   const expectedDroppedQueue = [
@@ -921,6 +921,12 @@ try {
       capture.files.map((file) => file.fileRole).sort().join(',') === 'JPEG,RAW'
     if (!hasExpectedRoles(firstDropped) || !hasExpectedRoles(secondDropped)) return false
 
+    const managedProjectRoot = `${join(storageRoot, `${localProjectId}_${projectName}`)}/`
+    const staysInManagedPhotos = (capture) => capture.files.every((file) =>
+      file.storedPath.startsWith(managedProjectRoot),
+    )
+    if (!staysInManagedPhotos(firstDropped) || !staysInManagedPhotos(secondDropped)) return false
+
     return JSON.stringify(
       queue.map((item) => `${item.subject}:${item.fileRole}:${item.fileName}`).sort(),
     ) === JSON.stringify(expectedDroppedQueue)
@@ -942,6 +948,7 @@ try {
         fileRole: file.fileRole,
         originalFilename: file.originalFilename,
         storedFilename: basename(file.storedPath),
+        storedPath: file.storedPath,
         uploadStatus: file.uploadStatus,
       })),
     }))

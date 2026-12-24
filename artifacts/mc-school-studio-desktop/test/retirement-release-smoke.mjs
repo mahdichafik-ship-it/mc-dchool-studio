@@ -1043,7 +1043,7 @@ try {
   // Capture while disconnected. This exercises cached authorization, local
   // matching, durable pending state, and remote-ID mapping. Reconnecting must
   // not silently upload; the photographer explicitly retries the pending file.
-  const expectedPreviewFileName = `John_Smith_${studentReference}.jpg`
+  const expectedPreviewFileName = `John_Smith_${studentReference}_Smith_John_release_${studentReference}.jpg`
   await installPreviewEventProbe(cdp, localStudentOneId, expectedPreviewFileName)
   online = false
   writeFileSync(sourcePhoto, releasePreviewFixture)
@@ -1085,13 +1085,18 @@ try {
   await waitFor('managed photo copy and SQLite photo row', async () => {
     const project = await cdp.evaluate(`window.api.invoke('projects:get', { projectId: ${localProjectId} })`)
     return project?.photoCount === 3 && findFiles(storageRoot).some((path) =>
-      new RegExp(`^John_Smith_${studentReference}(?:-\\d+)?\\.jpg$`, 'i').test(basename(path)),
+      basename(path) === expectedPreviewFileName,
     )
   }, 40_000)
   const managedPhoto = findFiles(storageRoot).find((path) =>
-    new RegExp(`^John_Smith_${studentReference}(?:-\\d+)?\\.jpg$`, 'i').test(basename(path)),
+    basename(path) === expectedPreviewFileName,
   )
   assert(managedPhoto)
+  const expectedManagedProjectRoot = `${join(storageRoot, `${localProjectId}_${projectName}`)}/`
+  assert(
+    managedPhoto.startsWith(expectedManagedProjectRoot),
+    'new capture originals must remain under the managed PHOTOS project folder',
+  )
   assert.deepEqual(readFileSync(managedPhoto), readFileSync(sourcePhoto))
 
   const offlineSession = await cdp.evaluate(`window.api.invoke('auth:getSession')`)

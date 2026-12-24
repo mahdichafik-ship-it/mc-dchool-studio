@@ -24,7 +24,7 @@ import {
 } from '../lib/storageLayout'
 import { formatStudentFolderName } from '../lib/photoFileNaming'
 import {
-  getProjectPhotoRoot,
+  getManagedProjectPhotoRoot,
   shouldUseUnifiedPhotoStorage,
 } from '../lib/projectPhotoStorage'
 import { syncClassCloudIdentity, syncStudentCloudIdentity, getSetting, setSetting, waitForActiveUploads } from './upload'
@@ -262,7 +262,7 @@ export function prepareProjectFolders(
   const project = projectDb.select().from(projectsTable).where(eq(projectsTable.id, projectId)).get()
   if (!project) return
 
-  const projectDir = getProjectPhotoRoot(getPhotosDir(), project)
+  const projectDir = getManagedProjectPhotoRoot(getPhotosDir(), project)
   mkdirSync(projectDir, { recursive: true })
 
   const classes = projectDb.select().from(classesTable).where(eq(classesTable.projectId, projectId)).all()

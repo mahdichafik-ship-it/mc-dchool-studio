@@ -24,7 +24,7 @@ test('fake card import keeps uncertain files safe and commits only reviewed port
 
     const db = getDb()
     const project = db.insert(schema.projectsTable)
-      .values({ schoolName: 'Synthetic QA School' })
+      .values({ schoolName: 'Synthetic QA School', photoStoragePolicyVersion: 1 })
       .returning()
       .get()
     const classroom = db.insert(schema.classesTable)
@@ -291,6 +291,25 @@ test('fake card import keeps uncertain files safe and commits only reviewed port
       photos.map(async (photo) => (await stat(photo.filePath)).isFile()),
     )
     assert.ok(managedFilesExist.every(Boolean), 'imported originals exist in managed student storage')
+    const managedPhotosRoot = join(
+      process.env.MC_SCHOOL_STUDIO_TEST_HOME_DIR,
+      'MC School Studio',
+      'PHOTOS',
+    )
+    assert.ok(
+      photos.every((photo) => photo.filePath.startsWith(`${managedPhotosRoot}/`)),
+      'legacy-policy JPEG portraits use the managed PHOTOS root',
+    )
+    assert.ok(
+      imageFiles.every((file) => file.storedPath.startsWith(`${managedPhotosRoot}/`)),
+      'legacy-policy RAW companions also use the managed PHOTOS root',
+    )
+    assert.match(
+      imageFiles.find((file) => file.fileRole === 'RAW').storedPath,
+      /TestAva_Example_QA_STUDENT_A_DSC_0002\.NEF$/,
+      'RAW retains the student name, generated ID, and camera filename',
+    )
+    assert.ok(photos.some(photo => photo.fileName === 'TestAva_Example_QA_STUDENT_A_DSC_0002.JPG'))
     const jpegOriginalsDirectory = join(
       process.env.MC_SCHOOL_STUDIO_TEST_HOME_DIR,
       'MC School Studio',
@@ -304,6 +323,20 @@ test('fake card import keeps uncertain files safe and commits only reviewed port
       await readdir(jpegOriginalsDirectory),
       [],
       'confirmed student JPEGs are not duplicated in project-level Originals',
+    )
+    const rawOriginalsDirectory = join(
+      process.env.MC_SCHOOL_STUDIO_TEST_HOME_DIR,
+      'MC School Studio',
+      'Jobs',
+      `Synthetic QA School-${project.id}`,
+      'Images',
+      'RAW',
+      'Originals',
+    )
+    assert.deepEqual(
+      await readdir(rawOriginalsDirectory),
+      [],
+      'confirmed RAW companions are not copied into project-level Originals',
     )
 
     const secondScan = await invoke('batchQrImport:scan', { projectId: project.id })

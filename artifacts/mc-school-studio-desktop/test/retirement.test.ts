@@ -17,6 +17,7 @@ test('retirement clears project records and only app-managed photo paths', () =>
       ],
       listPhotoPaths: () => [
         join(root, 'North _ Academy', 'Class A', 'portrait.jpg'),
+        join(root, '7_North _ Academy', 'Class A', 'John_Smith_ABC123', 'portrait.jpg'),
         join(root, '8', 'student-1', 'portrait.jpg'),
         join('/tmp', 'camera-originals', 'do-not-delete.jpg'),
       ],
@@ -33,6 +34,7 @@ test('retirement clears project records and only app-managed photo paths', () =>
 
   assert.equal(result.projectsCleared, 2)
   assert(removed.includes(join(root, 'North _ Academy')))
+  assert(removed.includes(join(root, '7_North _ Academy')))
   assert(removed.includes(join(root, 'South School')))
   assert(removed.includes(join(root, '7')))
   assert(removed.includes(join(root, '8')))

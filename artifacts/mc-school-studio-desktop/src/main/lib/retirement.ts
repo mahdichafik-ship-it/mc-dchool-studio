@@ -1,4 +1,5 @@
 import { relative, resolve, sep } from 'node:path'
+import { getManagedProjectPhotoRoot } from './projectPhotoStorage.ts'
 
 export type RetirementProject = {
   id: number
@@ -38,6 +39,7 @@ export function retireLocalProjects(
   for (const project of projects) {
     paths.add(resolve(photosRoot, safeProjectFolderName(project.schoolName)))
     paths.add(resolve(photosRoot, String(project.id)))
+    paths.add(resolve(getManagedProjectPhotoRoot(photosRoot, project)))
   }
 
   const orderedPaths = [...paths].sort((left, right) => right.length - left.length)

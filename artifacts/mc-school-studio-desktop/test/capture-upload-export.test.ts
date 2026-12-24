@@ -11,7 +11,7 @@ import {
   type ProjectSyncJob,
 } from '../src/main/ipc/upload.ts'
 import { parseUploadResponseJson } from '../src/main/lib/uploadResponseValidation.ts'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import sharp from 'sharp'
@@ -140,14 +140,16 @@ function addFile(
   })
 }
 
-test('exports every capture mode and keeps Lightroom ratings with JPEG/RAW copies', async () => {
+test('exports historical Jobs-path captures and keeps Lightroom ratings with JPEG/RAW copies', async () => {
   const root = mkdtempSync(join(tmpdir(), 'volume-capture-export-modes-'))
   try {
-    const jpegPath = join(root, 'source.jpg')
-    const rawPath = join(root, 'source.cr3')
+    const jpegPath = join(root, 'Jobs', 'legacy-project', 'Images', 'JPEG', 'Originals', 'source.jpg')
+    const rawPath = join(root, 'Jobs', 'legacy-project', 'Images', 'RAW', 'Originals', 'source.cr3')
     const jpegBytes = await sharp({
       create: { width: 2, height: 2, channels: 3, background: '#334455' },
     }).jpeg().toBuffer()
+    mkdirSync(join(root, 'Jobs', 'legacy-project', 'Images', 'JPEG', 'Originals'), { recursive: true })
+    mkdirSync(join(root, 'Jobs', 'legacy-project', 'Images', 'RAW', 'Originals'), { recursive: true })
     writeFileSync(jpegPath, jpegBytes)
     writeFileSync(rawPath, 'raw-bytes')
 

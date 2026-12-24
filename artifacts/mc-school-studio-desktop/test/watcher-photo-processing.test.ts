@@ -143,10 +143,10 @@ test('stores one full-resolution student copy and keeps the dropped source untou
 
     const destination = join(
       fixture.photosDir,
-      'Example School',
+      '1_Example School',
       'Class 3',
       'John_Smith_001234',
-      'John_Smith_001234.jpg',
+      'John_Smith_001234_Smith_John_class_school_001234.jpg',
     )
     assert.equal(existsSync(destination), true)
     assert.deepEqual(readFileSync(destination), jpegBytes)
@@ -169,10 +169,10 @@ test('emits a local preview before the managed copy and database persistence', a
   const { store, photos } = createStore()
   const destination = join(
     fixture.photosDir,
-    'Example School',
+    '1_Example School',
     'Class 3',
     'Dina_Zaki_AB12',
-    'Dina_Zaki_AB12.jpg',
+    'Dina_Zaki_AB12_DSC_8290.jpg',
   )
   const stages: string[] = []
 
@@ -204,10 +204,10 @@ test('can defer original persistence until after the preview is ready', async ()
   const { store, photos } = createStore()
   const destination = join(
     fixture.photosDir,
-    'Example School',
+    '1_Example School',
     'Class 3',
     'Dina_Zaki_AB12',
-    'Dina_Zaki_AB12.jpg',
+    'Dina_Zaki_AB12_DSC_8292.jpg',
   )
 
   try {
@@ -258,10 +258,10 @@ test('matches a barcode-renamed JPEG with a numeric frame suffix without QR fall
 
     const destination = join(
       fixture.photosDir,
-      'Example School',
+      '1_Example School',
       'Class 3',
       'John_Smith_001234',
-      'John_Smith_001234.JPG',
+      'John_Smith_001234_Smith_John_class_school_001234_595.JPG',
     )
     assert.equal(existsSync(destination), true)
     assert.equal(existsSync(fixture.sourcePath), true)
@@ -310,7 +310,10 @@ test('leaves an ID belonging to another project unmatched', async () => {
     assert.equal(existsSync(fixture.sourcePath), true)
     assert.equal(photos[0]?.studentId, null)
     assert.equal(photos[0]?.isMatched, false)
-    assert.equal(existsSync(fixture.photosDir), false)
+    assert.equal(
+      existsSync(join(fixture.photosDir, '1_Example School', 'Unassigned', 'Smith_John_class_school-009999.jpg')),
+      true,
+    )
   } finally {
     cleanup(fixture.root)
   }
@@ -356,7 +359,7 @@ test('routes a JPEG without a filename or QR identity to the selected student', 
     assert.equal(photos[0]?.studentId, 3)
     assert.equal(
       photos[0]?.filePath,
-      join(fixture.photosDir, 'Example School', 'Class 3', 'Dina_Zaki_AB12', 'Dina_Zaki_AB12.jpg'),
+      join(fixture.photosDir, '1_Example School', 'Class 3', 'Dina_Zaki_AB12', 'Dina_Zaki_AB12_DSC_8291.jpg'),
     )
     assert.equal(existsSync(fixture.sourcePath), true)
   } finally {
@@ -382,7 +385,13 @@ test('uses the selected student instead of a conflicting Smart Shooter filename'
     assert.equal(photos[0]?.studentId, 3)
     assert.equal(
       photos[0]?.filePath,
-      join(fixture.photosDir, 'Example School', 'Class 3', 'Dina_Zaki_AB12', 'Dina_Zaki_AB12.jpg'),
+      join(
+        fixture.photosDir,
+        '1_Example School',
+        'Class 3',
+        'Dina_Zaki_AB12',
+        'Dina_Zaki_AB12_Smith_John_class_school_001234.jpg',
+      ),
     )
     assert.equal(existsSync(fixture.sourcePath), true)
   } finally {

@@ -1,4 +1,4 @@
-import { getPersonPhotoFolder } from '../lib/projectPhotoStorage'
+import { assertManagedPhotoDestination, getManagedPersonPhotoFolder } from '../lib/projectPhotoStorage'
 import { formatUnifiedStudentPhotoName } from '../lib/photoFileNaming'
 import { BrowserWindow, app, dialog, ipcMain } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
@@ -1292,9 +1292,9 @@ async function commitReadyPhotos(
   }
 
   const photoSystem = getPhotoSystemLayout(app.getPath('home'), dirname(getPhotosDir()))
-  const projectStorage = project.photoStoragePolicyVersion === 2 ? null : ensureProjectStorageLayout(
-    getProjectStorageLayout(photoSystem, projectId, project.schoolName),
-  )
+  if (project.photoStoragePolicyVersion !== 2) {
+    ensureProjectStorageLayout(getProjectStorageLayout(photoSystem, projectId, project.schoolName))
+  }
   const result: BatchQrImportCommitResult = {
     imported: 0,
     duplicates: 0,
@@ -1370,6 +1370,7 @@ async function commitReadyPhotos(
         const outcome = await processWatchedPhoto(projectId, item.stagedPath, {
           store,
           photosDir: getPhotosDir(),
+          originalFileName: item.fileName,
           readQr: async () => null,
           targetStudentId: student.id,
           capturedAt,
@@ -1402,22 +1403,26 @@ async function commitReadyPhotos(
           details: `photoId=${outcome.photo.id}`,
         })
       } else {
-        const folder = projectStorage?.rawOriginals ?? getPersonPhotoFolder(
+        const className = db.select().from(classesTable)
+          .where(eq(classesTable.id, student.classId)).get()?.className ?? 'Unassigned Class'
+        const folder = getManagedPersonPhotoFolder(
           getPhotosDir(), project,
-          db.select().from(classesTable).where(eq(classesTable.id, student.classId)).get()?.className ?? 'Unassigned Class', student,
+          className,
+          student,
         )
         await mkdir(folder, { recursive: true })
-        const name = projectStorage ? item.fileName : formatUnifiedStudentPhotoName(
+        const name = formatUnifiedStudentPhotoName(
           student.firstName, student.lastName, student.generatedStudentId, item.fileName,
         )
         const rawPath = join(folder, nextAvailableRawName(folder, name))
+        assertManagedPhotoDestination(getPhotosDir(), rawPath)
         await copyFile(item.stagedPath, rawPath, fsConstants.COPYFILE_EXCL)
         let rawResult: ReturnType<typeof recordRawCapture>
         try {
           rawResult = recordRawCapture(db, {
             projectId,
-            studentId: projectStorage ? null : student.id,
-            classId: projectStorage ? null : student.classId,
+            studentId: student.id,
+            classId: student.classId,
             pairingStudentId: student.id,
             filePath: item.sourcePath,
             storedPath: rawPath,

@@ -1,13 +1,20 @@
 import { strict as assert } from 'node:assert'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import {
   getGroupPhotoFolder,
+  getManagedGroupPhotoFolder,
+  getManagedPersonPhotoFolder,
+  getManagedProjectPhotoRoot,
+  getManagedUnassignedPhotoFolder,
   getPersonPhotoFolder,
   getProjectPhotoRoot,
   getUnassignedPhotoFolder,
+  assertManagedPhotoDestination,
+  isWithinPhotoRoot,
   LEGACY_PHOTO_STORAGE_POLICY_VERSION,
   shouldUseUnifiedPhotoStorage,
   UNIFIED_PHOTO_STORAGE_ROLLOUT_AT,
@@ -16,6 +23,7 @@ import {
 import { formatUnifiedStudentPhotoName } from '../src/main/lib/photoFileNaming.ts'
 import { processWatchedPhoto, type WatchedPhotoStore } from '../src/main/lib/watchedPhotoProcessor.ts'
 import { relocateManagedPhotoFiles } from '../src/main/lib/managedPhotoRelocation.ts'
+import { copyManagedCaptureFile } from '../src/main/lib/managedCaptureCopy.ts'
 import { ensureLegacyColumns, recoverManagedPhotoMoveJournals } from '../src/main/db/migrations.ts'
 
 const timestamp = '2026-12-23T10:00:00.000Z'
@@ -65,6 +73,40 @@ test('projectPhotoStorage keeps legacy v1 roots unchanged and prefixes v2 roots 
   )
 })
 
+test('managed photo roots stay stable when cloud identity and rollout policy change', () => {
+  const photosDir = '/tmp/photos'
+  const project = { id: 7, cloudId: null, schoolName: 'New School', photoStoragePolicyVersion: 1 }
+  const root = getManagedProjectPhotoRoot(photosDir, project)
+
+  assert.equal(root, join(photosDir, '7_New School'))
+  assert.equal(
+    getManagedProjectPhotoRoot(photosDir, {
+      ...project,
+      cloudId: 91,
+      photoStoragePolicyVersion: 2,
+    }),
+    root,
+  )
+  assert.equal(
+    getManagedPersonPhotoFolder(photosDir, project, 'Class A', {
+      firstName: 'Mina', lastName: 'Ali', generatedStudentId: 'MINA001',
+    }),
+    join(root, 'Class A', 'Mina_Ali_MINA001'),
+  )
+  assert.equal(
+    getManagedGroupPhotoFolder(photosDir, project, 'Class A', 'Class Photo'),
+    join(root, 'Class A', 'Class Photo'),
+  )
+  assert.equal(getManagedUnassignedPhotoFolder(photosDir, project), join(root, 'Unassigned'))
+  assert.equal(isWithinPhotoRoot(photosDir, join(root, 'Unassigned', 'image.jpg')), true)
+  assert.equal(isWithinPhotoRoot(photosDir, join('/tmp', 'Jobs', 'image.jpg')), false)
+  assertManagedPhotoDestination(photosDir, join(root, 'Unassigned', 'image.jpg'))
+  assert.throws(
+    () => assertManagedPhotoDestination(photosDir, join('/tmp', 'Jobs', 'image.jpg')),
+    /under the managed PHOTOS folder/,
+  )
+})
+
 test('formatUnifiedStudentPhotoName uses the same readable naming for JPEG and RAW', () => {
   assert.equal(
     formatUnifiedStudentPhotoName('Omar', 'Ajar', '5108ABC', 'DSC_1234.JPG'),
@@ -76,7 +118,7 @@ test('formatUnifiedStudentPhotoName uses the same readable naming for JPEG and R
   )
 })
 
-test('processWatchedPhoto applies v2 folder, unified naming, and Unassigned storage while keeping v1 legacy', async () => {
+test('processWatchedPhoto stores matched and unmatched captures in PHOTOS for both policy versions', async () => {
   const root = mkdtempSync(join(tmpdir(), 'vc-unified-storage-'))
   try {
     const photosDir = join(root, 'PHOTOS')
@@ -85,9 +127,11 @@ test('processWatchedPhoto applies v2 folder, unified naming, and Unassigned stor
     const v1Source = join(spoolDir, 'DSC_0001.JPG')
     const v2MatchedSource = join(spoolDir, 'DSC_0002.JPG')
     const v2UnmatchedSource = join(spoolDir, 'DSC_0003.JPG')
+    const v1UnmatchedSource = join(spoolDir, 'DSC_0004.JPG')
     writeFileSync(v1Source, Buffer.from('v1-jpeg-bytes'))
     writeFileSync(v2MatchedSource, Buffer.from('v2-matched-bytes'))
     writeFileSync(v2UnmatchedSource, Buffer.from('v2-unmatched-bytes'))
+    writeFileSync(v1UnmatchedSource, Buffer.from('v1-unmatched-bytes'))
 
     const projects = [
       {
@@ -188,8 +232,10 @@ test('processWatchedPhoto applies v2 folder, unified naming, and Unassigned stor
     assert.equal(v1Result.kind, 'matched')
     assert.equal(
       v1Result.photo.filePath,
-      join(photosDir, 'Legacy School', 'CE1A', 'Lina_Bennani_LINA001', 'Lina_Bennani_LINA001.JPG'),
+      join(photosDir, '1_Legacy School', 'CE1A', 'Lina_Bennani_LINA001', 'Lina_Bennani_LINA001_DSC_0001.JPG'),
     )
+    assert.equal(readFileSync(v1Result.photo.filePath, 'utf8'), 'v1-jpeg-bytes')
+    assert.equal(existsSync(v1Source), true)
 
     const v2Matched = await processWatchedPhoto(2, v2MatchedSource, {
       store,
@@ -200,7 +246,7 @@ test('processWatchedPhoto applies v2 folder, unified naming, and Unassigned stor
     assert.equal(v2Matched.kind, 'matched')
     assert.equal(
       v2Matched.photo.filePath,
-      join(photosDir, '202_Future School', 'CE1A', 'Lina_Bennani_LINA002', 'Lina_Bennani_LINA002_DSC_0002.JPG'),
+      join(photosDir, '2_Future School', 'CE1A', 'Lina_Bennani_LINA002', 'Lina_Bennani_LINA002_DSC_0002.JPG'),
     )
     assert.equal(readFileSync(v2Matched.photo.filePath, 'utf8'), 'v2-matched-bytes')
 
@@ -212,9 +258,101 @@ test('processWatchedPhoto applies v2 folder, unified naming, and Unassigned stor
     assert.equal(v2Unmatched.kind, 'unmatched')
     assert.equal(
       v2Unmatched.filePath,
-      join(photosDir, '202_Future School', 'Unassigned', 'DSC_0003.JPG'),
+      join(photosDir, '2_Future School', 'Unassigned', 'DSC_0003.JPG'),
     )
     assert.equal(readFileSync(v2Unmatched.filePath, 'utf8'), 'v2-unmatched-bytes')
+
+    const v1Unmatched = await processWatchedPhoto(1, v1UnmatchedSource, {
+      store,
+      photosDir,
+      readQr: async () => null,
+    })
+    assert.equal(v1Unmatched.kind, 'unmatched')
+    assert.equal(v1Unmatched.filePath, join(photosDir, '1_Legacy School', 'Unassigned', 'DSC_0004.JPG'))
+    assert.equal(readFileSync(v1Unmatched.filePath, 'utf8'), 'v1-unmatched-bytes')
+    assert.equal(existsSync(v1UnmatchedSource), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('synthetic JPEG, RAW, group, and historical Jobs files obey the PHOTOS boundary', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vc-photo-root-contract-'))
+  try {
+    const photosDir = join(root, 'MC School Studio', 'PHOTOS')
+    const spoolDir = join(root, 'MC School Studio', 'Spool')
+    const jobsDir = join(root, 'MC School Studio', 'Jobs', 'legacy-project', 'Images', 'JPEG', 'Originals')
+    mkdirSync(spoolDir, { recursive: true })
+    mkdirSync(jobsDir, { recursive: true })
+
+    const historicalPath = join(jobsDir, 'legacy.jpg')
+    writeFileSync(historicalPath, Buffer.from('historical-jobs-photo'))
+    const historicalRecord = { filePath: historicalPath }
+    const historicalHash = createHash('sha256').update(readFileSync(historicalPath)).digest('hex')
+
+    const projects = [
+      { id: 11, cloudId: null, schoolName: 'Before Cutoff', photoStoragePolicyVersion: 1 },
+      { id: 12, cloudId: 812, schoolName: 'After Cutoff', photoStoragePolicyVersion: 2 },
+    ]
+    const newPhotoRecords: Array<{ storedPath: string }> = []
+
+    for (const project of projects) {
+      const spoolFiles = [
+        { name: `portrait-${project.id}.JPG`, bytes: Buffer.from(`jpeg-${project.id}`) },
+        { name: `portrait-${project.id}.NEF`, bytes: Buffer.from(`raw-${project.id}`) },
+        { name: `group-${project.id}.JPG`, bytes: Buffer.from(`group-jpeg-${project.id}`) },
+      ]
+      const sources = spoolFiles.map(({ name, bytes }) => {
+        const sourcePath = join(spoolDir, name)
+        writeFileSync(sourcePath, bytes)
+        return { sourcePath, bytes }
+      })
+
+      const personDir = getManagedPersonPhotoFolder(
+        photosDir,
+        project,
+        'Class A',
+        { firstName: 'Mina', lastName: 'Ali', generatedStudentId: `MINA${project.id}` },
+      )
+      const groupDir = getManagedGroupPhotoFolder(photosDir, project, 'Class A', 'Class Photo')
+      const personStoredPaths = [
+        join(personDir, `Mina_Ali_MINA${project.id}_portrait-${project.id}.JPG`),
+        join(personDir, `Mina_Ali_MINA${project.id}_portrait-${project.id}.NEF`),
+      ]
+      const groupStoredPath = join(groupDir, `Class_A_Class_Photo_group-${project.id}.JPG`)
+
+      for (const path of personStoredPaths) {
+        assertManagedPhotoDestination(photosDir, path)
+        mkdirSync(dirname(path), { recursive: true })
+      }
+      assertManagedPhotoDestination(photosDir, groupStoredPath)
+      mkdirSync(groupDir, { recursive: true })
+      copyFileSync(sources[0]!.sourcePath, personStoredPaths[0]!)
+      copyFileSync(sources[1]!.sourcePath, personStoredPaths[1]!)
+      await copyManagedCaptureFile(sources[2]!.sourcePath, groupStoredPath)
+      newPhotoRecords.push(...personStoredPaths.map((storedPath) => ({ storedPath })), {
+        storedPath: groupStoredPath,
+      })
+
+      for (const [index, storedPath] of [...personStoredPaths, groupStoredPath].entries()) {
+        const source = sources[index]!
+        assert.equal(isWithinPhotoRoot(photosDir, storedPath), true)
+        assert.equal(
+          createHash('sha256').update(readFileSync(storedPath)).digest('hex'),
+          createHash('sha256').update(source.bytes).digest('hex'),
+        )
+        assert.equal(existsSync(source.sourcePath), true)
+      }
+    }
+
+    assert.equal(newPhotoRecords.length, 6)
+    assert.ok(newPhotoRecords.every((record) => isWithinPhotoRoot(photosDir, record.storedPath)))
+    assert.ok(newPhotoRecords.every((record) => !record.storedPath.includes(`${join(root, 'MC School Studio', 'Jobs')}/`)))
+    assert.equal(historicalRecord.filePath, historicalPath)
+    assert.equal(
+      createHash('sha256').update(readFileSync(historicalPath)).digest('hex'),
+      historicalHash,
+    )
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

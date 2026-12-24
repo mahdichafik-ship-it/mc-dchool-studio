@@ -6,13 +6,15 @@ import type { getDb } from '../db'
 import { classesTable, photosTable, projectsTable, studentsTable } from '../db/schema.ts'
 import {
   extractStudentReference,
-  formatStudentFolderName,
-  formatStudentPhotoName,
   formatUnifiedStudentPhotoName,
 } from './photoFileNaming.ts'
 import { mirrorPhotoAsCapture } from './captureRepository.ts'
 import { markImagePipeline } from './imagePipelineDiagnostics.ts'
-import { getPersonPhotoFolder, getUnassignedPhotoFolder } from './projectPhotoStorage.ts'
+import {
+  assertManagedPhotoDestination,
+  getManagedPersonPhotoFolder,
+  getManagedUnassignedPhotoFolder,
+} from './projectPhotoStorage.ts'
 
 type DesktopDb = ReturnType<typeof getDb>
 type ProjectRow = typeof projectsTable.$inferSelect
@@ -66,6 +68,7 @@ export interface WatchedPhotoQrResult {
 export interface WatchedPhotoProcessorOptions {
   store: WatchedPhotoStore
   photosDir: string
+  originalFileName?: string
   readQr: (filePath: string, sourceBuffer?: Buffer) => Promise<WatchedPhotoQrResult | null>
   sourceBuffer?: Buffer
   targetStudentId?: number | null
@@ -105,10 +108,6 @@ function now() {
   return new Date().toISOString()
 }
 
-function safeFolderName(value: string): string {
-  return value.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, ' ').slice(0, 120) || 'Unknown'
-}
-
 function nextAvailableFileName(destinationDirs: string[], fileName: string): string {
   const isAvailable = (candidate: string) =>
     destinationDirs.every((directory) => !existsSync(join(directory, candidate)))
@@ -134,16 +133,13 @@ async function saveUnmatchedPhoto(
   reason: string,
   sourceBuffer?: Buffer,
 ): Promise<WatchedPhotoResult> {
-  let storedPath = filePath
-  let storedFileName = fileName
-  if (project.photoStoragePolicyVersion === 2) {
-    const destinationDir = getUnassignedPhotoFolder(photosDir, project)
-    storedFileName = nextAvailableFileName([destinationDir], fileName)
-    storedPath = join(destinationDir, storedFileName)
-    await mkdir(destinationDir, { recursive: true })
-    if (sourceBuffer) await writeFile(storedPath, Buffer.from(sourceBuffer), { flag: 'wx' })
-    else await copyFile(filePath, storedPath, constants.COPYFILE_EXCL)
-  }
+  const destinationDir = getManagedUnassignedPhotoFolder(photosDir, project)
+  const storedFileName = nextAvailableFileName([destinationDir], fileName)
+  const storedPath = join(destinationDir, storedFileName)
+  assertManagedPhotoDestination(photosDir, storedPath)
+  await mkdir(destinationDir, { recursive: true })
+  if (sourceBuffer) await writeFile(storedPath, Buffer.from(sourceBuffer), { flag: 'wx' })
+  else await copyFile(filePath, storedPath, constants.COPYFILE_EXCL)
   store.insertPhoto({
     projectId: project.id,
     studentId: null,
@@ -177,28 +173,16 @@ export async function persistMatchedPhoto(
   context: MatchedPhotoPersistenceContext,
   diagnosticId?: string,
 ): Promise<PhotoRow> {
-  const destDir = context.project.photoStoragePolicyVersion === 2
-    ? getPersonPhotoFolder(
-      photosDir,
-      context.project,
-      context.classRow?.className ?? 'Unassigned Class',
-      context.student,
-    )
-    : join(
-      photosDir,
-      safeFolderName(context.project.schoolName),
-      safeFolderName(context.classRow?.className ?? 'Unassigned Class'),
-      safeFolderName(
-        formatStudentFolderName(
-          context.student.firstName,
-          context.student.lastName,
-          context.student.generatedStudentId,
-        ),
-      ),
-    )
+  const destDir = getManagedPersonPhotoFolder(
+    photosDir,
+    context.project,
+    context.classRow?.className ?? 'Unassigned Class',
+    context.student,
+  )
   const outputFileName = nextAvailableFileName([destDir], context.fileName)
   await mkdir(destDir, { recursive: true })
   const destPath = join(destDir, outputFileName)
+  assertManagedPhotoDestination(photosDir, destPath)
   markImagePipeline(diagnosticId, 'file move started', `destination=${destPath} mode=async-copy`)
   if (context.sourceBuffer) {
     // Persist the same snapshot that was decoded for validation/preview. The
@@ -235,6 +219,7 @@ export async function processWatchedPhoto(
   {
     store,
     photosDir,
+    originalFileName,
     readQr,
     sourceBuffer,
     targetStudentId = null,
@@ -244,7 +229,7 @@ export async function processWatchedPhoto(
     deferPersistence = false,
   }: WatchedPhotoProcessorOptions,
 ): Promise<WatchedPhotoResult> {
-  const fileName = basename(filePath)
+  const fileName = basename(originalFileName ?? filePath)
   const project = store.findProject(projectId)
   if (!project) throw new Error(`Project ${projectId} not found`)
 
@@ -299,16 +284,9 @@ export async function processWatchedPhoto(
   }
 
   const effectiveCapturedAt = capturedAt ?? now()
-  const destinationFileName = project.photoStoragePolicyVersion === 2
-    ? formatUnifiedStudentPhotoName(
-      student.firstName, student.lastName, student.generatedStudentId, fileName,
-    )
-    : formatStudentPhotoName(
-      student.firstName,
-      student.lastName,
-      student.generatedStudentId,
-      fileName,
-    )
+  const destinationFileName = formatUnifiedStudentPhotoName(
+    student.firstName, student.lastName, student.generatedStudentId, fileName,
+  )
   markImagePipeline(
     diagnosticId,
     'student assigned',

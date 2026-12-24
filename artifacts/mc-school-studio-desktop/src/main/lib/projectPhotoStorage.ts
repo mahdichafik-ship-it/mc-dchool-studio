@@ -1,4 +1,4 @@
-import { join } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { formatStudentFolderName } from './photoFileNaming.ts'
 
 export interface ProjectPhotoStorageIdentity {
@@ -43,6 +43,69 @@ export function getProjectPhotoRoot(
   }
   const stableId = project.cloudId ?? project.id
   return join(photosDir, `${stableId}_${readableName}`)
+}
+
+/**
+ * Root for all new managed originals. Use the immutable local SQLite project
+ * ID so cloud identity repairs and project-name changes cannot redirect later
+ * captures into a second folder. Existing records must keep using storedPath.
+ */
+export function getManagedProjectPhotoRoot(
+  photosDir: string,
+  project: ProjectPhotoStorageIdentity,
+): string {
+  return join(photosDir, `${project.id}_${safeFolderName(project.schoolName)}`)
+}
+
+export function isWithinPhotoRoot(photosDir: string, candidatePath: string): boolean {
+  const pathFromRoot = relative(resolve(photosDir), resolve(candidatePath))
+  return pathFromRoot !== ''
+    && pathFromRoot !== '..'
+    && !pathFromRoot.startsWith(`..${sep}`)
+    && !isAbsolute(pathFromRoot)
+}
+
+export function assertManagedPhotoDestination(photosDir: string, destinationPath: string): void {
+  if (!isWithinPhotoRoot(photosDir, destinationPath)) {
+    throw new Error('New photo originals must be stored under the managed PHOTOS folder.')
+  }
+}
+
+export function getManagedPersonPhotoFolder(
+  photosDir: string,
+  project: ProjectPhotoStorageIdentity,
+  className: string,
+  person: PersonPhotoStorageIdentity,
+): string {
+  return join(
+    getManagedProjectPhotoRoot(photosDir, project),
+    safeFolderName(className || 'Unassigned Class'),
+    safeFolderName(formatStudentFolderName(
+      person.firstName,
+      person.lastName,
+      person.generatedStudentId,
+    )),
+  )
+}
+
+export function getManagedGroupPhotoFolder(
+  photosDir: string,
+  project: ProjectPhotoStorageIdentity,
+  className: string,
+  groupName: string,
+): string {
+  return join(
+    getManagedProjectPhotoRoot(photosDir, project),
+    safeFolderName(className || 'Unassigned Class'),
+    safeFolderName(groupName || 'Unassigned Group'),
+  )
+}
+
+export function getManagedUnassignedPhotoFolder(
+  photosDir: string,
+  project: ProjectPhotoStorageIdentity,
+): string {
+  return join(getManagedProjectPhotoRoot(photosDir, project), 'Unassigned')
 }
 
 export function getPersonPhotoFolder(

@@ -29,6 +29,46 @@ export interface Project {
 export type ProjectType = 'school' | 'corporate'
 export type ProjectSyncStatus = 'active' | 'finished_local' | 'syncing' | 'sync_failed' | 'synced'
 
+export type CloudConnectionDiagnosticSource =
+  | 'connection check'
+  | 'cloud sync'
+  | 'photo upload'
+  | 'review sync'
+  | 'app network indicator'
+
+export type CloudConnectionDiagnosticOutcome =
+  | 'connected'
+  | 'failed'
+  | 'network_online'
+  | 'network_offline'
+
+export type CloudConnectionDiagnosticService =
+  | 'platform_google_drive'
+  | 'google_drive'
+  | 'dropbox'
+
+export interface CloudConnectionDiagnosticEvent {
+  at: string
+  outcome: CloudConnectionDiagnosticOutcome
+  source: CloudConnectionDiagnosticSource
+  category: string
+  message: string
+  host: string | null
+  httpStatus?: number
+  errorCode?: string
+  firstAt?: string
+  occurrences?: number
+  service?: CloudConnectionDiagnosticService
+}
+
+export interface CloudConnectionDiagnosticsReport {
+  status: 'connected' | 'offline' | 'unknown'
+  host: string | null
+  lastCheckedAt: string | null
+  lastConnectedAt: string | null
+  events: CloudConnectionDiagnosticEvent[]
+}
+
 export type BatchQrImportStatus =
   | 'scanning'
   | 'review'

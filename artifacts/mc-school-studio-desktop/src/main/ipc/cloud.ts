@@ -16,6 +16,7 @@ import {
   isCloudSessionVerified,
   markCloudSessionUnavailable,
   markCloudSessionVerified,
+  recordCloudServiceFailure,
 } from './upload'
 import { WorkBarrier } from '../lib/workBarrier'
 import { serializeDefaultGroupRosterSnapshot } from '../lib/groupRoster'
@@ -68,9 +69,15 @@ export function registerCloudHandlers() {
       })
 
       if (!res.ok) {
-        if (res.status === 401) invalidateDesktopCredentials(true)
-        else if (res.status >= 500) markCloudSessionUnavailable()
         const body = await res.json().catch(() => ({})) as { error?: string }
+        const error = body.error ? new Error(body.error) : undefined
+        if (res.status === 401) {
+          invalidateDesktopCredentials(true, { source: 'cloud sync', apiUrl, httpStatus: res.status, error })
+        } else if (res.status >= 500) {
+          markCloudSessionUnavailable({ source: 'cloud sync', apiUrl, httpStatus: res.status, error })
+        } else {
+          recordCloudServiceFailure({ source: 'cloud sync', apiUrl, httpStatus: res.status, error })
+        }
         return { ok: false, error: body.error ?? `Server returned ${res.status}` }
       }
 
@@ -78,10 +85,10 @@ export function registerCloudHandlers() {
          ...project,
          projectType: normalizeProjectType(project.projectType),
        }))
-      markCloudSessionVerified()
+      markCloudSessionVerified('cloud sync', apiUrl)
       return { ok: true, projects }
     } catch (err) {
-      markCloudSessionUnavailable()
+      markCloudSessionUnavailable({ source: 'cloud sync', apiUrl, error: err })
       return { ok: false, error: String(err) }
     }
   })
@@ -115,9 +122,15 @@ export function registerCloudHandlers() {
         })
 
         if (!res.ok) {
-          if (res.status === 401) invalidateDesktopCredentials(true)
-          else if (res.status >= 500) markCloudSessionUnavailable()
           const body = await res.json().catch(() => ({})) as { error?: string }
+          const error = body.error ? new Error(body.error) : undefined
+          if (res.status === 401) {
+            invalidateDesktopCredentials(true, { source: 'cloud sync', apiUrl, httpStatus: res.status, error })
+          } else if (res.status >= 500) {
+            markCloudSessionUnavailable({ source: 'cloud sync', apiUrl, httpStatus: res.status, error })
+          } else {
+            recordCloudServiceFailure({ source: 'cloud sync', apiUrl, httpStatus: res.status, error })
+          }
           return { ok: false, error: body.error ?? `Server returned ${res.status}` }
         }
 
@@ -145,7 +158,7 @@ export function registerCloudHandlers() {
           groups?: { id: number; projectId?: number; classId?: number | null; name: string; isDefaultClassGroup?: boolean; memberStudentIds?: number[] }[]
           groupMembers?: { groupId: number; studentId: number }[]
         }
-        markCloudSessionVerified()
+        markCloudSessionVerified('cloud sync', apiUrl)
 
         if (cloudImportBarrier.isDisabled() || getSetting('desktop_retired') === '1') {
           return { ok: false, error: 'Cloud sync stopped because this desktop was retired.' }

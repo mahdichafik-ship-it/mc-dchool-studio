@@ -1,6 +1,6 @@
 {
   "name": "@workspace/mc-school-studio-desktop",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "private": true,
   "description": "Desktop photo capture and matching app for school photo days",
   "author": "Volume Capture",
@@ -18,6 +18,7 @@
     "test:wireless-assignment": "node --experimental-strip-types --test test/wireless-assignment-safety.test.ts",
     "test:wireless-selection": "node --experimental-strip-types --test test/wireless-selection-assignment.test.ts",
     "test:offline-flow": "node --experimental-strip-types --test test/offline-capture-flow.test.ts",
+    "test:connection-diagnostics": "node --experimental-strip-types --test test/connection-diagnostics.test.ts",
     "test:watcher": "node --experimental-strip-types --test test/watcher-photo-processing.test.ts",
     "test:wireless-spool": "node --experimental-strip-types --test test/wireless-spool.test.ts",
     "test:upload-retry": "node --experimental-strip-types --test test/upload-retry-schedule.test.ts",

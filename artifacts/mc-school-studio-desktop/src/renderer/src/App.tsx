@@ -122,15 +122,20 @@ export default function App() {
     }
     const interval = window.setInterval(() => { void refreshSession() }, 15_000)
     const markOffline = () => {
+      void window.api.invoke('connection:networkHint', { online: false }).catch(() => undefined)
       setAuth((previous) => previous.status === 'signed-in'
         ? { ...previous, offline: true }
         : previous)
     }
-    window.addEventListener('online', refreshSession)
+    const markOnline = () => {
+      void window.api.invoke('connection:networkHint', { online: true }).catch(() => undefined)
+      void refreshSession()
+    }
+    window.addEventListener('online', markOnline)
     window.addEventListener('offline', markOffline)
     return () => {
       window.clearInterval(interval)
-      window.removeEventListener('online', refreshSession)
+      window.removeEventListener('online', markOnline)
       window.removeEventListener('offline', markOffline)
     }
   }, [auth.status])
@@ -333,6 +338,7 @@ export default function App() {
       {currentPage === 'settings' && (
         <Settings
           member={auth.member}
+          offline={auth.offline === true}
           captureNotificationsEnabled={captureNotificationsEnabled}
           onCaptureNotificationsChange={changeCaptureNotifications}
           onSignedOut={() => setAuth({ status: 'signed-out', error: 'You have signed out of this desktop.' })}

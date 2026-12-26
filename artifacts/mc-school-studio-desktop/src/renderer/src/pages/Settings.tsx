@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react'
-import { FolderOpen, UserCircle, Info, Loader, AlertTriangle, RefreshCw, LogOut, Bell } from 'lucide-react'
+import { FolderOpen, UserCircle, Info, Loader, AlertTriangle, RefreshCw, LogOut, Bell, Wifi, WifiOff, Clock, Copy } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useGlobalErrorCount } from '@/hooks/useApi'
+import { formatConnectionDiagnosticsReport } from '../../../shared/connectionDiagnosticsReport'
+import type { CloudConnectionDiagnosticsReport } from '../../../shared/types'
 
 type UpdateStatus =
   | 'checking'
@@ -21,6 +23,7 @@ interface UpdateState {
 
 interface SettingsProps {
   member?: { email: string; role: string }
+  offline?: boolean
   captureNotificationsEnabled: boolean
   onCaptureNotificationsChange: (enabled: boolean) => void
   onSignedOut: () => void
@@ -28,6 +31,7 @@ interface SettingsProps {
 
 export function Settings({
   member,
+  offline = false,
   captureNotificationsEnabled,
   onCaptureNotificationsChange,
   onSignedOut,
@@ -35,6 +39,9 @@ export function Settings({
   const [photosDir, setPhotosDir] = useState<string>('')
   const [spoolDir, setSpoolDir] = useState<string>('')
   const [updateState, setUpdateState] = useState<UpdateState>({ status: 'unsupported' })
+  const [connectionDiagnostics, setConnectionDiagnostics] = useState<CloudConnectionDiagnosticsReport | null>(null)
+  const [checkingConnection, setCheckingConnection] = useState(false)
+  const [connectionActionMessage, setConnectionActionMessage] = useState<string | null>(null)
   const { count: globalErrorCount } = useGlobalErrorCount()
 
   useEffect(() => {
@@ -42,7 +49,18 @@ export function Settings({
     window.api.invoke('app:getSpoolDir').then(setSpoolDir)
 
     window.api.invoke('update:getState').then(setUpdateState)
-    return window.api.on('update:status', setUpdateState)
+    const refreshConnectionDiagnostics = () => {
+      window.api.invoke('connection:getDiagnostics')
+        .then(setConnectionDiagnostics)
+        .catch(() => undefined)
+    }
+    refreshConnectionDiagnostics()
+    const diagnosticsTimer = window.setInterval(refreshConnectionDiagnostics, 5000)
+    const unsubscribeUpdate = window.api.on('update:status', setUpdateState)
+    return () => {
+      window.clearInterval(diagnosticsTimer)
+      unsubscribeUpdate()
+    }
   }, [])
 
   async function handleOpenPhotosDir() {
@@ -73,6 +91,43 @@ export function Settings({
     setUpdateState({ status: 'checking' })
     const result = await window.api.invoke('update:check')
     setUpdateState(result)
+  }
+
+  async function handleCheckConnection() {
+    setCheckingConnection(true)
+    setConnectionActionMessage(null)
+    try {
+      await window.api.invoke('auth:getSession')
+      const report = await window.api.invoke('connection:getDiagnostics') as CloudConnectionDiagnosticsReport
+      setConnectionDiagnostics(report)
+      setConnectionActionMessage(report.status === 'connected'
+        ? 'The desktop app reached Volume Capture.'
+        : report.events[0]?.message ?? 'The connection check did not complete.')
+    } catch {
+      setConnectionActionMessage('The connection check could not be completed.')
+      const report = await window.api.invoke('connection:getDiagnostics')
+        .catch(() => null) as CloudConnectionDiagnosticsReport | null
+      if (report) setConnectionDiagnostics(report)
+    } finally {
+      setCheckingConnection(false)
+    }
+  }
+
+  async function handleCopyConnectionReport() {
+    setConnectionActionMessage(null)
+    try {
+      const report = connectionDiagnostics
+        ?? await window.api.invoke('connection:getDiagnostics') as CloudConnectionDiagnosticsReport
+      await navigator.clipboard.writeText(formatConnectionDiagnosticsReport(report))
+      setConnectionActionMessage('Safe connection report copied. It excludes sign-in tokens, response text, file paths, photos, and student details.')
+    } catch {
+      setConnectionActionMessage('Could not copy the report. Check that clipboard access is available.')
+    }
+  }
+
+  function formatConnectionTime(value: string): string {
+    const date = new Date(value)
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
   }
 
   async function handleInstallUpdate() {
@@ -187,6 +242,104 @@ export function Settings({
                   {captureNotificationsEnabled ? 'Turn capture notifications off' : 'Turn capture notifications on'}
                 </span>
               </button>
+            </div>
+          </div>
+
+          {/* Cloud connection diagnostics */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5">
+            <div className="flex items-center gap-3 mb-3">
+              {offline
+                ? <WifiOff className="size-5 text-amber-600" />
+                : <Wifi className="size-5 text-teal-600" />}
+              <h3 className="font-semibold text-slate-900">Cloud connection</h3>
+            </div>
+            <p className="text-sm text-slate-500 mb-3">
+              This records when the desktop app can or cannot reach Volume Capture and shows the network error category.
+              The history stays on this Mac and never includes photos or sign-in tokens.
+            </p>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">
+              <p className={`font-medium ${offline ? 'text-amber-800' : 'text-slate-800'}`}>
+                Current app status: {offline ? 'Offline' : connectionDiagnostics?.status === 'connected' ? 'Connected' : 'Not confirmed yet'}
+              </p>
+              <p className="mt-1 text-xs text-slate-600">
+                Server address used by this Mac: <code>{connectionDiagnostics?.host ?? 'Loading…'}</code>
+              </p>
+              <p className="mt-1 text-xs text-slate-600">
+                Last server check: {connectionDiagnostics?.lastCheckedAt
+                  ? formatConnectionTime(connectionDiagnostics.lastCheckedAt)
+                  : 'No server check recorded yet'}
+              </p>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleCheckConnection()}
+                disabled={checkingConnection}
+              >
+                {checkingConnection ? <Loader className="animate-spin" /> : <RefreshCw />}
+                {checkingConnection ? 'Checking…' : 'Check connection'}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleCopyConnectionReport()}
+              >
+                <Copy />
+                Copy safe report
+              </Button>
+              <span className="text-xs text-slate-500">
+                A successful check may resume queued cloud uploads.
+              </span>
+            </div>
+            {connectionActionMessage && (
+              <p role="status" className="mt-2 text-sm text-slate-700">{connectionActionMessage}</p>
+            )}
+            <div className="mt-4">
+              <div className="flex items-center gap-2 mb-2">
+                <Clock className="size-4 text-slate-500" />
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Recent connection events</p>
+              </div>
+              {connectionDiagnostics?.events.length ? (
+                <ul className="space-y-2 max-h-64 overflow-auto">
+                  {connectionDiagnostics.events.slice(0, 12).map((event, index) => (
+                    <li key={`${event.at}-${index}`} className="rounded-lg border border-slate-100 bg-white p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className={`text-xs font-semibold ${
+                          event.outcome === 'connected' || event.outcome === 'network_online'
+                            ? 'text-teal-700'
+                            : event.outcome === 'failed' || event.outcome === 'network_offline'
+                              ? 'text-amber-800'
+                              : 'text-slate-600'
+                        }`}>
+                          {event.outcome === 'connected' ? 'Connected'
+                            : event.outcome === 'failed' ? `Failed · ${event.category}`
+                              : event.outcome === 'network_offline' ? 'App reported offline'
+                                : 'App reported network available'}
+                        </span>
+                        <time className="text-xs text-slate-500">{formatConnectionTime(event.at)}</time>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-700">{event.message}</p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        {event.source}
+                        {event.service
+                          ? ` · ${event.service === 'platform_google_drive'
+                            ? 'Volume Capture Google Drive'
+                            : event.service === 'google_drive' ? 'Google Drive' : 'Dropbox'}`
+                          : ''}
+                        {event.occurrences && event.occurrences > 1
+                          ? ` · repeated ${event.occurrences} times since ${formatConnectionTime(event.firstAt ?? event.at)}`
+                          : ''}
+                        {event.httpStatus ? ` · HTTP ${event.httpStatus}` : ''}
+                        {event.errorCode ? ` · ${event.errorCode}` : ''}
+                        {event.host ? ` · ${event.host}` : ''}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-slate-500">No connection events have been recorded yet.</p>
+              )}
             </div>
           </div>
 

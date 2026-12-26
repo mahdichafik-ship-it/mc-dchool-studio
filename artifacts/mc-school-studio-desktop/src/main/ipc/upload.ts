@@ -26,10 +26,27 @@ import {
 } from '../db/schema'
 import { normalizeProjectType } from '../../shared/types'
 import { eq, and, or, asc, isNull } from 'drizzle-orm'
-import type { LiveUploadQueueItem, LiveUploadState, UploadStatus } from '../../shared/types'
+import type {
+  CloudConnectionDiagnosticEvent,
+  CloudConnectionDiagnosticService,
+  CloudConnectionDiagnosticSource,
+  CloudConnectionDiagnosticsReport,
+  LiveUploadQueueItem,
+  LiveUploadState,
+  UploadStatus,
+} from '../../shared/types'
 import { assertCaptureBatchComplete } from '../lib/captureBatch'
 import { buildCaptureReviewStatus } from '../lib/captureReviewStatus'
 import { reconcileLegacyPhotosAsCaptures } from '../lib/captureRepository'
+import {
+  appendConnectionEvent,
+  classifyConnectionFailure,
+  classifyHttpConnectionStatus,
+  getSafeConnectionHost,
+  inferConnectionService,
+  makeNetworkIndicatorEvent,
+  MAX_CLOUD_CONNECTION_EVENTS,
+} from '../lib/connectionDiagnostics'
 import { getEligibleUploadJobs } from '../lib/uploadRetrySchedule'
 import { AsyncTaskLimiter, runWithConcurrency } from '../lib/uploadConcurrency'
 import { startActiveUploadRun } from '../lib/activeUploadRun'
@@ -134,6 +151,185 @@ export function getDesktopApiUrl(): string {
     ? process.env.MC_SCHOOL_STUDIO_SMOKE_API_URL?.trim()
     : undefined
   return smokeTestUrl || getSetting('upload_api_url') || DEFAULT_API_URL
+}
+
+const connectionDiagnosticsSettingKey = 'cloud_connection_diagnostics_v1'
+const diagnosticSources = new Set<CloudConnectionDiagnosticSource>([
+  'connection check',
+  'cloud sync',
+  'photo upload',
+  'review sync',
+  'app network indicator',
+])
+const diagnosticOutcomes = new Set(['connected', 'failed', 'network_online', 'network_offline'])
+const diagnosticServices = new Set<CloudConnectionDiagnosticService>([
+  'platform_google_drive',
+  'google_drive',
+  'dropbox',
+])
+
+function readStoredCloudConnectionDiagnostics(): CloudConnectionDiagnosticsReport {
+  const empty: CloudConnectionDiagnosticsReport = {
+    status: 'unknown',
+    host: null,
+    lastCheckedAt: null,
+    lastConnectedAt: null,
+    events: [],
+  }
+  try {
+    const value = getSetting(connectionDiagnosticsSettingKey)
+    if (!value) return empty
+    const parsed = JSON.parse(value) as Partial<CloudConnectionDiagnosticsReport>
+    const events = Array.isArray(parsed.events)
+      ? parsed.events.slice(0, MAX_CLOUD_CONNECTION_EVENTS).flatMap((candidate) => {
+          if (!candidate || typeof candidate !== 'object') return []
+          const event = candidate as Partial<CloudConnectionDiagnosticEvent>
+          if (typeof event.at !== 'string'
+            || typeof event.outcome !== 'string'
+            || !diagnosticOutcomes.has(event.outcome)
+            || typeof event.source !== 'string'
+            || !diagnosticSources.has(event.source as CloudConnectionDiagnosticSource)) return []
+          return [{
+            at: event.at.slice(0, 64),
+            outcome: event.outcome as CloudConnectionDiagnosticEvent['outcome'],
+            source: event.source as CloudConnectionDiagnosticSource,
+            category: typeof event.category === 'string' ? event.category.slice(0, 48) : 'unknown',
+            message: typeof event.message === 'string' ? event.message.slice(0, 180) : 'Connection event recorded.',
+            host: getSafeConnectionHost(typeof event.host === 'string' ? `https://${event.host}` : null),
+            ...(Number.isInteger(event.httpStatus) ? { httpStatus: event.httpStatus } : {}),
+            ...(typeof event.errorCode === 'string' && /^[A-Z0-9_.-]{1,40}$/.test(event.errorCode)
+              ? { errorCode: event.errorCode }
+              : {}),
+            ...(typeof event.firstAt === 'string' ? { firstAt: event.firstAt.slice(0, 64) } : {}),
+            ...(Number.isInteger(event.occurrences) && (event.occurrences ?? 0) > 1
+              ? { occurrences: Math.min(event.occurrences!, 999) }
+              : {}),
+            ...(typeof event.service === 'string' && diagnosticServices.has(event.service as CloudConnectionDiagnosticService)
+              ? { service: event.service as CloudConnectionDiagnosticService }
+              : {}),
+          }]
+        })
+      : []
+    return {
+      status: parsed.status === 'connected' || parsed.status === 'offline' ? parsed.status : 'unknown',
+      host: null,
+      lastCheckedAt: typeof parsed.lastCheckedAt === 'string' ? parsed.lastCheckedAt : null,
+      lastConnectedAt: typeof parsed.lastConnectedAt === 'string' ? parsed.lastConnectedAt : null,
+      events,
+    }
+  } catch {
+    return empty
+  }
+}
+
+function saveCloudConnectionDiagnostics(report: CloudConnectionDiagnosticsReport): void {
+  setSetting(connectionDiagnosticsSettingKey, JSON.stringify(report))
+}
+
+export function getCloudConnectionDiagnostics(): CloudConnectionDiagnosticsReport {
+  return {
+    ...readStoredCloudConnectionDiagnostics(),
+    host: getSafeConnectionHost(getDesktopApiUrl()),
+  }
+}
+
+function makeConnectionFailureEvent(input: {
+  source: CloudConnectionDiagnosticSource
+  apiUrl?: string
+  error?: unknown
+  httpStatus?: number
+  service?: CloudConnectionDiagnosticService
+}): CloudConnectionDiagnosticEvent {
+  const failure = input.httpStatus === undefined
+    ? classifyConnectionFailure(input.error)
+    : classifyHttpConnectionStatus(input.httpStatus)
+  const service = input.service ?? inferConnectionService(input.error)
+  const serviceName = service === 'platform_google_drive'
+    ? 'Volume Capture Google Drive'
+    : service === 'google_drive' ? 'Google Drive' : service === 'dropbox' ? 'Dropbox' : null
+  return {
+    at: new Date().toISOString(),
+    outcome: 'failed',
+    source: input.source,
+    category: failure.category,
+    message: serviceName ? `${failure.message} Provider: ${serviceName}.` : failure.message,
+    host: getSafeConnectionHost(input.apiUrl ?? getDesktopApiUrl()),
+    ...(input.httpStatus === undefined ? {} : { httpStatus: input.httpStatus }),
+    ...(failure.errorCode ? { errorCode: failure.errorCode } : {}),
+    ...(service ? { service } : {}),
+  }
+}
+
+export function recordCloudConnectionFailure(input: {
+  source: CloudConnectionDiagnosticSource
+  apiUrl?: string
+  error?: unknown
+  httpStatus?: number
+}): void {
+  const current = readStoredCloudConnectionDiagnostics()
+  const now = new Date().toISOString()
+  const event = makeConnectionFailureEvent(input)
+  saveCloudConnectionDiagnostics({
+    ...current,
+    status: 'offline',
+    host: event.host,
+    lastCheckedAt: now,
+    events: appendConnectionEvent(current.events, event),
+  })
+}
+
+export function recordCloudServiceFailure(input: {
+  source: CloudConnectionDiagnosticSource
+  apiUrl?: string
+  error?: unknown
+  httpStatus?: number
+  service?: CloudConnectionDiagnosticService
+}): void {
+  const current = readStoredCloudConnectionDiagnostics()
+  const event = makeConnectionFailureEvent(input)
+  saveCloudConnectionDiagnostics({
+    ...current,
+    host: event.host,
+    events: appendConnectionEvent(current.events, event),
+  })
+}
+
+export function recordCloudConnectionSuccess(
+  source: CloudConnectionDiagnosticSource = 'connection check',
+  apiUrl = getDesktopApiUrl(),
+): void {
+  const now = new Date().toISOString()
+  const current = readStoredCloudConnectionDiagnostics()
+  const host = getSafeConnectionHost(apiUrl)
+  const events = current.status === 'connected'
+    ? current.events
+    : appendConnectionEvent(current.events, {
+        at: now,
+        outcome: 'connected',
+        source,
+        category: 'connected',
+        message: 'The app reached Volume Capture and the desktop session was accepted.',
+        host,
+      })
+  saveCloudConnectionDiagnostics({
+    status: 'connected',
+    host,
+    lastCheckedAt: now,
+    lastConnectedAt: now,
+    events,
+  })
+}
+
+export function recordCloudNetworkIndicator(online: boolean): void {
+  const current = readStoredCloudConnectionDiagnostics()
+  saveCloudConnectionDiagnostics({
+    ...current,
+    status: online ? current.status : 'offline',
+    events: appendConnectionEvent(
+      current.events,
+      makeNetworkIndicatorEvent(online, getSafeConnectionHost(getDesktopApiUrl())),
+    ),
+  })
 }
 
 export function saveConnectionToken(token: string) {
@@ -426,13 +622,28 @@ export function enableCloudSyncAfterSignIn(): void {
   retryPendingReviewsAfterConnectionRestore()
 }
 
-export function markCloudSessionUnavailable(): void {
+export function markCloudSessionUnavailable(diagnostic: {
+  source?: CloudConnectionDiagnosticSource
+  apiUrl?: string
+  error?: unknown
+  httpStatus?: number
+} = {}): void {
   cloudSessionVerified = false
+  recordCloudConnectionFailure({
+    source: diagnostic.source ?? 'cloud sync',
+    apiUrl: diagnostic.apiUrl,
+    error: diagnostic.error,
+    httpStatus: diagnostic.httpStatus,
+  })
 }
 
-export function markCloudSessionVerified(): void {
+export function markCloudSessionVerified(
+  source: CloudConnectionDiagnosticSource = 'connection check',
+  apiUrl = getDesktopApiUrl(),
+): void {
   if (cloudSyncDisabledForRetirement) return
   cloudSessionVerified = true
+  recordCloudConnectionSuccess(source, apiUrl)
   retryPendingRosterCloudIdentities()
   kickEnabledLiveUploads()
   retryPendingReviewsAfterConnectionRestore()
@@ -724,8 +935,17 @@ export async function syncGroupCloudIdentities(projectId: number): Promise<void>
       })
     }
     if (!response.ok) {
+      const responseText = await response.text()
       if (response.status === 401) invalidateDesktopCredentials(true)
-      throw new Error(`Could not synchronize group "${group.name}" (HTTP ${response.status}: ${await response.text()})`)
+      else {
+        recordCloudServiceFailure({
+          source: 'cloud sync',
+          apiUrl,
+          error: new Error(responseText),
+          httpStatus: response.status,
+        })
+      }
+      throw new Error(`Could not synchronize group "${group.name}" (HTTP ${response.status}: ${responseText})`)
     }
     const payload = await response.json().catch(() => ({})) as { id?: number; groupId?: number; cloudId?: number }
     const cloudId = payload.id ?? payload.groupId ?? payload.cloudId
@@ -743,8 +963,16 @@ export async function syncGroupCloudIdentities(projectId: number): Promise<void>
   }
 }
 
-export function invalidateDesktopCredentials(notifyRenderer = false): void {
-  markCloudSessionUnavailable()
+export function invalidateDesktopCredentials(
+  notifyRenderer = false,
+  diagnostic?: {
+    source?: CloudConnectionDiagnosticSource
+    apiUrl?: string
+    error?: unknown
+    httpStatus?: number
+  },
+): void {
+  markCloudSessionUnavailable(diagnostic ?? { source: 'cloud sync', httpStatus: 401 })
   deleteSetting('desktop_connection_token')
   deleteSetting('desktop_cached_member')
   if (notifyRenderer) {
@@ -773,6 +1001,12 @@ function isConnectivityFailure(error: unknown): boolean {
   return error.name === 'AbortError'
     || error.name === 'TimeoutError'
     || error.name === 'TypeError'
+}
+
+function getHttpStatusFromError(error: unknown): number | undefined {
+  if (!(error instanceof Error)) return undefined
+  const match = error.message.match(/\bHTTP\s+(\d{3})\b/i)
+  return match ? Number(match[1]) : undefined
 }
 
 export async function completeR2Upload(
@@ -935,7 +1169,14 @@ async function performUploadPhoto(
   } catch (err) {
     const error = normalizeUploadError(err)
     const retryable = isRetryableUploadFailure(error)
-    if (isConnectivityFailure(error)) markCloudSessionUnavailable()
+    if (isConnectivityFailure(error)) {
+      markCloudSessionUnavailable({ source: 'photo upload', apiUrl: getDesktopApiUrl(), error })
+    } else {
+      const httpStatus = getHttpStatusFromError(error)
+      if (httpStatus && httpStatus !== 401) {
+        recordCloudServiceFailure({ source: 'photo upload', apiUrl: getDesktopApiUrl(), error, httpStatus })
+      }
+    }
     console.error(`[Upload] Upload ${retryable ? 'waiting for connectivity' : 'failed'}:`, error)
     db.update(photosTable)
       .set({ uploadStatus: retryable ? 'pending' : 'error' })
@@ -1078,7 +1319,19 @@ async function performUploadCaptureFile(captureId: number, fileId: number, captu
   } catch (error) {
     const normalizedError = normalizeUploadError(error)
     const retryable = isRetryableUploadFailure(normalizedError)
-    if (isConnectivityFailure(normalizedError)) markCloudSessionUnavailable()
+    if (isConnectivityFailure(normalizedError)) {
+      markCloudSessionUnavailable({ source: 'photo upload', apiUrl: getDesktopApiUrl(), error: normalizedError })
+    } else {
+      const httpStatus = getHttpStatusFromError(normalizedError)
+      if (httpStatus && httpStatus !== 401) {
+        recordCloudServiceFailure({
+          source: 'photo upload',
+          apiUrl: getDesktopApiUrl(),
+          error: normalizedError,
+          httpStatus,
+        })
+      }
+    }
     console.error(`[Upload] Capture file ${retryable ? 'waiting for connectivity' : 'failed'}:`, normalizedError)
     setCaptureFileStatus(captureId, fileId, retryable ? 'pending' : 'error', undefined)
     throw normalizedError
@@ -1144,7 +1397,19 @@ async function performUploadGroupCaptureFile(captureId: number, fileId: number, 
   } catch (error) {
     const normalizedError = normalizeUploadError(error)
     const retryable = isRetryableUploadFailure(normalizedError)
-    if (isConnectivityFailure(normalizedError)) markCloudSessionUnavailable()
+    if (isConnectivityFailure(normalizedError)) {
+      markCloudSessionUnavailable({ source: 'photo upload', apiUrl: getDesktopApiUrl(), error: normalizedError })
+    } else {
+      const httpStatus = getHttpStatusFromError(normalizedError)
+      if (httpStatus && httpStatus !== 401) {
+        recordCloudServiceFailure({
+          source: 'photo upload',
+          apiUrl: getDesktopApiUrl(),
+          error: normalizedError,
+          httpStatus,
+        })
+      }
+    }
     db.update(groupCaptureFilesTable).set({ uploadStatus: retryable ? 'pending' : 'error' })
       .where(eq(groupCaptureFilesTable.id, fileId)).run()
     throw normalizedError
@@ -1184,9 +1449,19 @@ async function performSyncGroupCaptureReview(captureId: number): Promise<void> {
       return
     }
     const body = await response.text().catch(() => '')
+    if (response.status !== 401) {
+      recordCloudServiceFailure({
+        source: 'review sync',
+        apiUrl,
+        error: new Error(body),
+        httpStatus: response.status,
+      })
+    }
     console.warn(`[Review] Group review sync failed with HTTP ${response.status}${body ? `: ${body}` : ''}`)
   } catch (error) {
-    if (isConnectivityFailure(error)) markCloudSessionUnavailable()
+    if (isConnectivityFailure(error)) {
+      markCloudSessionUnavailable({ source: 'review sync', apiUrl: getDesktopApiUrl(), error })
+    }
     console.warn('[Review] Group review sync deferred:', error)
   }
 }
@@ -1293,9 +1568,19 @@ async function performSyncCaptureReview(captureId: number): Promise<void> {
       return
     }
     const body = await response.text().catch(() => '')
+    if (response.status !== 401) {
+      recordCloudServiceFailure({
+        source: 'review sync',
+        apiUrl,
+        error: new Error(body),
+        httpStatus: response.status,
+      })
+    }
     console.warn(`[Review] Portrait review sync failed with HTTP ${response.status}${body ? `: ${body}` : ''}`)
   } catch (error) {
-    if (isConnectivityFailure(error)) markCloudSessionUnavailable()
+    if (isConnectivityFailure(error)) {
+      markCloudSessionUnavailable({ source: 'review sync', apiUrl: getDesktopApiUrl(), error })
+    }
     console.warn('[Review] Cloud review sync deferred:', error)
   }
 }
@@ -2343,6 +2628,13 @@ export async function finishProjectCaptureBatch(
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function registerUploadHandlers() {
+  ipcMain.handle('connection:getDiagnostics', () => getCloudConnectionDiagnostics())
+  ipcMain.handle('connection:networkHint', (_event, { online }: { online: boolean }) => {
+    if (typeof online !== 'boolean') return { ok: false }
+    recordCloudNetworkIndicator(online)
+    return { ok: true }
+  })
+
   ipcMain.handle('upload:deleteUnmatched', async (_e, { projectId, key }: { projectId: number; key: string }) => {
     if (!/^capture:\d+$/.test(key)) throw new Error('Only unmatched capture files can be deleted here.')
     const fileId = Number(key.slice('capture:'.length))
@@ -2438,17 +2730,21 @@ export function registerUploadHandlers() {
         signal: AbortSignal.timeout(5000),
       })
       if (response.ok) {
-        markCloudSessionVerified()
+        markCloudSessionVerified('connection check', apiUrl)
         await syncPendingCaptureReviews()
         await syncPendingGroupCaptureReviews()
         return { ok: true }
       }
       if (response.status === 401) invalidateDesktopCredentials(true)
-      else if (response.status >= 500) markCloudSessionUnavailable()
+      else if (response.status >= 500) {
+        markCloudSessionUnavailable({ source: 'connection check', apiUrl, httpStatus: response.status })
+      } else {
+        recordCloudServiceFailure({ source: 'connection check', apiUrl, httpStatus: response.status })
+      }
       const body = await response.json().catch(() => ({})) as { error?: string }
       return { ok: false, error: body.error ?? `Server returned ${response.status}` }
     } catch (err) {
-      markCloudSessionUnavailable()
+      markCloudSessionUnavailable({ source: 'connection check', apiUrl, error: err })
       return { ok: false, error: getUploadErrorMessage(err) }
     }
   })

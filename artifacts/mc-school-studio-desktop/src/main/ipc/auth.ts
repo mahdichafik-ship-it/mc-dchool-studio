@@ -231,21 +231,21 @@ async function performCurrentSessionCheck(): Promise<AuthSession> {
     }
     if (response.ok && payload.member) {
       setSetting('desktop_cached_member', JSON.stringify(payload.member))
-      markCloudSessionVerified()
+      markCloudSessionVerified('connection check', apiUrl)
       return { signedIn: true, member: payload.member }
     }
     if (response.status === 401) {
-      invalidateDesktopCredentials()
+      invalidateDesktopCredentials(false, { source: 'connection check', apiUrl, httpStatus: response.status })
       return { signedIn: false, error: 'Your desktop session was signed out or revoked. Sign in again.' }
     }
     if (response.status >= 500) {
-      markCloudSessionUnavailable()
+      markCloudSessionUnavailable({ source: 'connection check', apiUrl, httpStatus: response.status })
       return getOfflineSession()
     }
-    markCloudSessionUnavailable()
+    markCloudSessionUnavailable({ source: 'connection check', apiUrl, httpStatus: response.status })
     return { signedIn: false, error: payload.error ?? `Could not reach Volume Capture (${response.status})` }
-  } catch {
-    markCloudSessionUnavailable()
+  } catch (error) {
+    markCloudSessionUnavailable({ source: 'connection check', apiUrl, error })
     return getOfflineSession()
   }
 }
